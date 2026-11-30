@@ -1,3 +1,4 @@
+import { POSTGRES_MODEL_USAGE_SQL } from './postgres-model-usage.mjs';
 import { POSTGRES_FORGE_GALLERY_SCHEMA_SQL } from './postgres-forge-gallery.mjs';
 import { POSTGRES_AGENT_RUN_FEED_SQL } from './postgres-agent-run-feed.mjs';
 import { POSTGRES_SESSION_RECALL_NONBLOCKING_SQL } from './postgres-session-recall-nonblocking.mjs';
@@ -443,4 +444,8 @@ ALTER TABLE workflow_follow_through_waits ADD COLUMN github_verified_at TIMESTAM
 ALTER TABLE workflow_follow_through_waits ADD COLUMN github_unresolved_since TIMESTAMPTZ;
 UPDATE workflow_follow_through_waits SET github_unresolved_since=now() WHERE status='waiting' AND github_poll_diagnostic IS NOT NULL;
 ` },
+  { version: 119, name: 'agent-run-completions-completed-at-index', sql: `
+CREATE INDEX agent_run_completions_completed_at_idx ON agent_run_completions (completed_at);
+` },
+  { version: 120, name: 'generic-model-usage', sql: POSTGRES_MODEL_USAGE_SQL },
 ]);

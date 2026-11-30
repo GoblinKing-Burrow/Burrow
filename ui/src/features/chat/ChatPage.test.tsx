@@ -1041,7 +1041,9 @@ it('keeps the same passive Runtime Actions card expanded as work resumes, withou
       items: [{ id: 'registered', label: 'Register audit', status: 'ok' as const }],
     },
   };
+  const onOpenBackgroundMinion = vi.fn();
   const { props, container, rerender, onSend } = renderChat({
+    onOpenBackgroundMinion,
     draft: 'Ordinary chat still works',
     backgroundActivities: [activity],
   });
@@ -1060,14 +1062,42 @@ it('keeps the same passive Runtime Actions card expanded as work resumes, withou
         {
           ...activity,
           waiting: false,
-          activity: { ...activity.activity, liveLabel: 'Following up on Auditor' },
+          sourceLabel: 'Auditor follow-up',
+          activity: { ...activity.activity, liveLabel: 'Repair regression: Running tests' },
+          minions: [
+            {
+              id: 'repair',
+              sessionId: 'repair-chat',
+              label: 'Repair regression',
+              status: 'Running',
+              tone: 'pending',
+              currentWork: 'Running tests',
+            },
+            {
+              id: 'review',
+              label: 'Peer review',
+              status: 'Finished',
+              tone: 'ok',
+              result: 'Reviewed the fixes.',
+            },
+          ],
         },
       ]}
     />,
   );
-  const resumed = screen.getByText('Following up on Auditor').closest('details');
+  const resumed = screen.getByText('Repair regression: Running tests').closest('details');
   expect(resumed).toBe(waiting);
   expect(resumed?.open).toBe(true);
+  expect(resumed?.querySelector('summary small')?.textContent).toBe('Auditor follow-up');
+  const minions = within(screen.getByRole('list', { name: 'Follow-up Minions' }));
+  expect(minions.getByText('Running tests')).toBeTruthy();
+  expect(minions.getByText('Reviewed the fixes.')).toBeTruthy();
+  expect(minions.getByText('Finished')).toBeTruthy();
+  expect(minions.queryByRole('button', { name: 'Peer review' })).toBeNull();
+  fireEvent.click(minions.getByRole('button', { name: 'Repair regression' }));
+  expect(onOpenBackgroundMinion).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ id: 'repair', sessionId: 'repair-chat' }),
+  );
   expect(screen.getAllByText('Register audit')).toHaveLength(1);
   expect(container.querySelector('textarea')?.disabled).toBe(false);
   expect(container.querySelectorAll('.chat-messages article')).toHaveLength(0);
@@ -1188,4 +1218,23 @@ it.each([false, true])('cancels only the expanded wait stage (claim race: %s)', 
   } finally {
     vi.unstubAllGlobals();
   }
+});
+
+describe('agent-bar activity is not a composer lock', () => {
+  it.each(['Working', 'Waiting', 'Unknown'])(
+    'keeps normal sending available while the agent is %s elsewhere',
+    (activity) => {
+      const backgroundAgent = { ...agent, activity };
+      const { onSend } = renderChat({ selected: backgroundAgent, parent: backgroundAgent });
+      const input = screen.getByRole('textbox', { name: 'Message' });
+      expect(input).toHaveProperty('disabled', false);
+      fireEvent.change(input, { target: { value: 'A normal follow-up' } });
+      const send = screen.getByRole('button', { name: 'Send message' });
+      expect(send).toHaveProperty('disabled', false);
+      expect(screen.queryByRole('button', { name: 'Stop response' })).toBeNull();
+      if (activity === 'Working') fireEvent.click(send);
+      else fireEvent.keyDown(input, { key: 'Enter' });
+      expect(onSend).toHaveBeenCalledWith('A normal follow-up', expect.any(Function));
+    },
+  );
 });

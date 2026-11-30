@@ -1,3 +1,4 @@
+import type { AgentExecutionConfiguration } from './types';
 import { getBasicAuthHeader, hasBasicCredentials } from './auth';
 import { clientBudgets } from './clientBudgets';
 
@@ -57,20 +58,13 @@ export type RuntimeMetrics = {
   };
 };
 
-export type RuntimeAgent = {
+export type RuntimeAgent = AgentExecutionConfiguration & {
   modAgent?: import('./types').ModAgentMetadata | null;
   id: string;
   name: string;
   enabled: boolean;
   avatar?: string | null;
   contextConfig?: { a2aInDefault?: boolean };
-  executionEnvironment?: {
-    kind: 'local' | 'remote' | 'unresolved';
-    providerId?: string;
-    targetId?: string;
-    legacyKind?: string;
-    workspaceRoot: string;
-  } | null;
 };
 
 export type MinionHarness = 'burrow' | 'codex' | 'claude' | 'gemini';
@@ -85,6 +79,9 @@ export type MinionAncestry = {
   rootSessionId?: string | null;
   rootRunId?: string | null;
 };
+
+/** Agent-wide display activity; never a selected-session composer lock. */
+export type AgentActivity = 'working' | 'waiting' | 'idle';
 
 export type AgentStatus = MinionAncestry & {
   harness?: MinionHarness;
@@ -453,6 +450,10 @@ export type ActiveBackgroundFollowThrough = {
   modId?: string;
   status: 'waiting' | 'running';
   progress?: ActiveChatRun['progress'];
+  executionRunId?: string | null;
+  executionSessionId?: string | null;
+  /** Minions linked by Core to this exact continuation, including settled results. */
+  subagents?: ActiveSubagent[];
 };
 
 export type ActiveChatRunsResponse = {
@@ -504,6 +505,7 @@ export type SessionTurn = {
     chatInput?: import('../features/chat/chatInputs').ChatInputMetadata;
     steering?: { id: string; status: string; createdAt?: string };
     toolActivity?: ToolActivity;
+    workflowFollowThrough?: { subagents?: ActiveSubagent[] };
     attachments?: SessionAttachment[];
     outputArtifacts?: GeneratedArtifact[];
     progress?: RunProgress;

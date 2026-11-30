@@ -844,6 +844,7 @@ describe('coverage evidence and anchor fencing', () => {
     const { result } = renderRuntimeAgents('smatchet');
     await waitFor(() => expect(result.current.registryState).toBe('ready'));
     expect(result.current.agents[0]).toMatchObject({
+      activity: 'Unknown',
       minionCoverage: 'unavailable',
       minionScope: 'session',
       subagents: [],
@@ -1457,4 +1458,192 @@ it('keeps acknowledged model, connection and tuning across an older in-flight ov
   });
   unmount();
   runtimeProviders.current = [];
+});
+
+describe('agent-wide display activity', () => {
+  beforeEach(() => {
+    apiMock.mockReset();
+    runtimeProviders.current = [];
+  });
+
+  const agent = { id: 'smatchet', name: 'Smatchet', enabled: true };
+  const overview = (activity?: string, status = 'IDLE', enabled = true) => ({
+    agents: [
+      {
+        agent: { ...agent, enabled },
+        sessionId: 'default',
+        selection: null,
+        status: { activity, agents: [{ sessionId: 'default', status }] },
+        contexts: {},
+      },
+    ],
+  });
+
+  it.each([
+    ['working', 'IDLE', 'Working'],
+    ['waiting', 'IDLE', 'Waiting'],
+    ['working', 'WAITING', 'Working'],
+    ['idle', 'THINKING', 'Idle'],
+    [undefined, 'THINKING', 'Thinking'],
+  ])('uses aggregate %s ahead of session %s', async (activity, sessionStatus, expected) => {
+    apiMock.mockImplementation(async (path) => {
+      if (path === '/api/agents') return { agents: [agent] };
+      if (path === '/api/agents/overview') return overview(activity, sessionStatus);
+      throw Error(`Unexpected path: ${path}`);
+    });
+    const { result } = renderRuntimeAgents('smatchet');
+    await waitFor(() => expect(result.current.registryState).toBe('ready'));
+    expect(result.current.agents[0].activity).toBe(expected);
+  });
+
+  it('reconciles background work, external wait, resume, settlement and reload from the runtime', async () => {
+    let activity = 'working';
+    apiMock.mockImplementation(async (path) => {
+      if (path === '/api/agents') return { agents: [agent] };
+      if (path === '/api/agents/overview') return overview(activity);
+      throw Error(`Unexpected path: ${path}`);
+    });
+    const view = renderRuntimeAgents('smatchet');
+    await waitFor(() => expect(view.result.current.agents[0]?.activity).toBe('Working'));
+    // The runtime owns whether a continuation completed, failed or was cancelled.
+    for (const next of ['waiting', 'working', 'idle', 'waiting', 'idle']) {
+      activity = next;
+      await act(async () => {
+        await view.result.current.refreshAgents();
+      });
+      expect(view.result.current.agents[0].activity.toLowerCase()).toBe(next);
+    }
+    activity = 'waiting';
+    view.unmount();
+    const reloaded = renderRuntimeAgents('smatchet');
+    await waitFor(() => expect(reloaded.result.current.agents[0]?.activity).toBe('Waiting'));
+  });
+
+  it.each(['working', 'waiting', 'idle'])(
+    'shows Unknown rather than inferring Idle after %s fails, including reload, then recovers',
+    async (activity) => {
+      let failed = false;
+      const healthy = { id: 'hatchet', name: 'Hatchet', enabled: true };
+      apiMock.mockImplementation(async (path) => {
+        if (path === '/api/agents') return { agents: [agent, healthy] };
+        if (path === '/api/agents/overview')
+          return {
+            agents: [
+              failed
+                ? {
+                    ...overview().agents[0],
+                    error: 'Agent status/context unavailable',
+                    status: { agents: [] },
+                  }
+                : overview(activity).agents[0],
+              { ...overview(failed ? 'working' : 'idle').agents[0], agent: healthy },
+            ],
+          };
+        throw Error(`Unexpected path: ${path}`);
+      });
+      const view = renderRuntimeAgents('smatchet');
+      await waitFor(() => expect(view.result.current.registryState).toBe('ready'));
+      expect(view.result.current.agents.map((item) => item.activity)).toEqual([
+        activity[0].toUpperCase() + activity.slice(1),
+        'Idle',
+      ]);
+
+      failed = true;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        await act(async () => {
+          await view.result.current.refreshAgents();
+        });
+        expect(view.result.current.agents.map((item) => item.activity)).toEqual([
+          'Unknown',
+          'Working',
+        ]);
+      }
+      view.unmount();
+      const reloaded = renderRuntimeAgents('smatchet');
+      await waitFor(() => expect(reloaded.result.current.registryState).toBe('ready'));
+      expect(reloaded.result.current.agents[0].activity).toBe('Unknown');
+
+      failed = false;
+      await act(async () => {
+        await reloaded.result.current.refreshAgents();
+      });
+      expect(reloaded.result.current.agents[0].activity.toLowerCase()).toBe(activity);
+      reloaded.unmount();
+    },
+  );
+
+  it.each(['ordinary', 'mod', 'changed anchor', 'disabled'])(
+    'does not trust activity included alongside an explicit %s entry error',
+    async (kind) => {
+      apiMock.mockImplementation(async (path) => {
+        if (path === '/api/agents') return { agents: [agent] };
+        if (path === '/api/agents/overview')
+          return {
+            agents: [
+              {
+                ...overview('working', 'THINKING', kind !== 'disabled').agents[0],
+                agent: {
+                  ...agent,
+                  enabled: kind !== 'disabled',
+                  ...(kind === 'mod' ? { modAgent: { ownerModId: 'example' } } : {}),
+                },
+                sessionId: kind === 'changed anchor' ? 'old-session' : 'default',
+                error: 'Partial overview failed',
+              },
+            ],
+          };
+        throw Error(`Unexpected path: ${path}`);
+      });
+      const { result } = renderRuntimeAgents('smatchet');
+      await waitFor(() => expect(result.current.registryState).toBe('ready'));
+      expect(result.current.agents[0].activity).toBe(kind === 'disabled' ? 'Disabled' : 'Unknown');
+    },
+  );
+
+  it('keeps successful legacy responses without aggregate activity distinct from entry errors', async () => {
+    apiMock.mockImplementation(async (path) => {
+      if (path === '/api/agents') return { agents: [agent] };
+      if (path === '/api/agents/overview')
+        return { agents: [{ ...overview().agents[0], status: { agents: [] } }] };
+      throw Error(`Unexpected path: ${path}`);
+    });
+    const { result } = renderRuntimeAgents('smatchet');
+    await waitFor(() => expect(result.current.registryState).toBe('ready'));
+    expect(result.current.agents[0].activity).toBe('Idle');
+  });
+
+  it('keeps a disabled identity disabled even when an activity is present', async () => {
+    apiMock.mockImplementation(async (path) =>
+      path === '/api/agents' ? { agents: [agent] } : overview('working', 'THINKING', false),
+    );
+    const { result } = renderRuntimeAgents('smatchet');
+    await waitFor(() => expect(result.current.registryState).toBe('ready'));
+    expect(result.current.agents[0].activity).toBe('Disabled');
+  });
+
+  it('keeps agent-wide activity when a changed session anchor fences context', async () => {
+    let anchor = 'default';
+    apiMock.mockImplementation(async (path) => {
+      if (path === '/api/agents') return { agents: [agent] };
+      if (path === '/api/agents/overview') {
+        anchor = 'another-session';
+        return overview('working');
+      }
+      throw Error(`Unexpected path: ${path}`);
+    });
+    const { result } = renderHook(() =>
+      useRuntimeAgents({
+        selectedAgentId: 'smatchet',
+        selectedStreamId: 'smatchet',
+        setSelectedAgentId,
+        parentSessionIdForAgent: () => anchor,
+        runtimeProviders,
+        setSelectedStreamId,
+        onNoAgents,
+        reportError,
+      }),
+    );
+    await waitFor(() => expect(result.current.registryState).toBe('ready'));
+    expect(result.current.agents[0]).toMatchObject({ activity: 'Working', context: null });
+  });
 });

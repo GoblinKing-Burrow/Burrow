@@ -128,9 +128,27 @@ Control exports `mountControl({modId,root,api})` and may return cleanup or `{unm
 
 Settings exports lowercase-kebab `settingsSections` and `mountSettings({modId,runtimeScope,section,agents,primary,overflow,api,fetchContent,accessApi,refreshAgents,saveAgentExecutionEnvironment,confirm,navigate,setDraft})`. Surfaces expose `replace`, `replaceChildren`, and `clear`. Ordinary mods normally need only `section`, `primary`, and `api`. Declarative `settingsContribution`/`createSettingsContribution` is also supported. Current imperative hosts additionally supply app-owned `confirm`, guarded `navigate`, and `setDraft` lifecycle helpers; use these rather than native browser dialogs or bypassing dirty-form navigation. See the [Tutor UI contribution contract](https://docs.goblin-kingdom.com/burrow-tutor/advanced/ui-contributions/) for exact signatures and disposal behavior.
 
+Declarative `form-inventory` items may include `formGroups`: independently saveable groups with `id`, `label`, optional `meta`/`description`, `fields[]` and `actions[]`. Group IDs are unique within the inventory item. Field and action IDs are unique across the entire section, including section-level fields/actions, items and groups. Actions use the existing guarded-save lifecycle. Optional `fieldEffect: "preserve"` keeps the existing draft/baseline after success; `"reset"` restores initial field values. Omission promotes accepted values to the baseline. These values control form state, not whether the underlying operation is authorized.
+
+Declarative modules may export `handleSettingsAction(actionId, values, context?)`. The optional Core-owned context supplies `readAgents(): Promise<Agent[]>` and `saveAgentExecutionConfiguration(agentId, config): Promise<void>`. The latter writes the agent's generic `executionTargets`, `defaultExecutionTargetId`, or legacy `executionEnvironment` through the authenticated Core client. Read the current configuration before partial edits and preserve assignments not being edited. Two-argument handlers remain compatible; feature-detect helpers on older hosts. This action context is distinct from imperative `mountSettings` context. Full validation and draft semantics are documented in Burrow-UI's `SETTINGS_UI_CONTRACT.md` and `MOD_SETTINGS_UI_API.md`.
+
 Archive exports `mountArchive({modId,runtimeScope,root,api,date})`; `date` is `YYYY-MM-DD` or empty. Return cleanup or `{update?,unmount?}`.
 
 ## Lifecycle and compatibility
+
+A Mod owning an exclusive resource can declare `"updateStrategy": "stop-before-start"`.
+Core rejects busy updates before retiring the current host, then fully closes that
+host before activating the replacement. Only after successful activation and
+catalog publication does Core expose the new execution provider. A brief reconnect
+is expected; this is not zero-downtime listener transfer. Failed activation or
+publication uses distribution compensation to restore the previous files and
+reactivate them; the failed update stays failed. An unsuccessful recovery remains
+explicit. Existing trust, assignments and Mod data are not reset. This declaration
+is provider-neutral and also applies on the first update from an older Mod release.
+Omitting it (or `"staged"`) retains the usual activate-first publication strategy.
+Unknown strategy values are rejected. Required resources must actually be ready
+before a Mod resolves `activate()`.
+
 
 Flow: add Git source, refresh, install, explicitly enable, separately grant tools, then update/disable/uninstall. Fresh installs start disabled. Updates preserve enabled state. Active work can return busy. Disable removes live routes/tools. Uninstall removes code/catalog/grants but preserves settings, secrets, and mod-data.
 

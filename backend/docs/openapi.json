@@ -56,6 +56,10 @@
     {
       "name": "Completion events",
       "description": "Operator-owned GitHub workflow_run completion watches and retained event execution receipts."
+    },
+    {
+      "name": "Reporting",
+      "description": "Read-only aggregate reports for Grafana and other HTTP clients."
     }
   ],
   "paths": {
@@ -288,7 +292,7 @@
         ],
         "summary": "List current-generation chat inputs",
         "operationId": "listChatInputs",
-        "description": "Returns all durable inputs in accepted order for the selected agent/session and the current reset generation. Only side snapshot metadata is public; captured transcript and profile content are not returned. See docs/busy-chat-inputs.md.",
+        "description": "Returns all durable inputs in accepted order for the selected agent/session and the current reset generation. Only side snapshot metadata is public; captured transcript and profile content are not returned. See docs/busy-chat-inputs.md. Includes holdMain even when there are no inputs.",
         "parameters": [
           {
             "$ref": "#/components/parameters/AgentId"
@@ -355,6 +359,49 @@
             "$ref": "#/components/responses/ErrorResponse"
           },
           "413": {
+            "$ref": "#/components/responses/ErrorResponse"
+          },
+          "500": {
+            "$ref": "#/components/responses/ErrorResponse"
+          }
+        }
+      }
+    },
+    "/api/chat/inputs/resume": {
+      "post": {
+        "tags": [
+          "Chat"
+        ],
+        "summary": "Resume a session main queue",
+        "operationId": "resumeChatQueue",
+        "description": "Clears the current-generation session hold even with no held input. Requeues all held main inputs in FIFO order without restarting cancelled work. Returns a fresh list and hold state.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChatQueueResumeRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/ChatInputListResponse"
+          },
+          "400": {
+            "$ref": "#/components/responses/ErrorResponse"
+          },
+          "401": {
+            "$ref": "#/components/responses/ErrorResponse"
+          },
+          "403": {
+            "$ref": "#/components/responses/ErrorResponse"
+          },
+          "404": {
+            "$ref": "#/components/responses/ErrorResponse"
+          },
+          "409": {
             "$ref": "#/components/responses/ErrorResponse"
           },
           "500": {
@@ -4317,7 +4364,7 @@
           "Agents"
         ],
         "summary": "Read bulk agent UI overview",
-        "description": "Return registered agents with identities, requested-session/descendant status, context usage, and model selections in one request. The optional sessions map selects each agent\u2019s session. Status uses the same runtime-owned ancestry as /api/agent-status, including metadata-only live descendants and honest orphans. Context inspection is bounded to the requested session plus 12 descendants per agent; contextHydration.truncated reports omitted contexts, not a truncated status tree. Opt in to agent-wide minions with minionScope: agent (session is the default). status.minionScope: agent confirms a successful all-origin scan for that agent; disabled/error entries do not claim coverage. The anchor session and its activity remain independent. Ordinary unrelated chats are not minions; requested child anchors retain depth and appear once. Depth-two orphans without root metadata keep unknown roots. Context hydration remains bounded to the anchor plus 12 distinct minion sessions; session recovery and cancellation stay scoped.",
+        "description": "Return registered agents with identities, requested-session/descendant status, context usage, and model selections in one request. The optional sessions map selects each agent\u2019s session. Status uses the same runtime-owned ancestry as /api/agent-status, including metadata-only live descendants and honest orphans. Context inspection is bounded to the requested session plus 12 descendants per agent; contextHydration.truncated reports omitted contexts, not a truncated status tree. Opt in to agent-wide minions with minionScope: agent (session is the default). status.minionScope: agent confirms a successful all-origin scan for that agent; disabled/error entries do not claim coverage. The anchor session and its session-row status remain independent. The additive status.activity enum (working, waiting, idle) summarizes all live admitted execution and authorized durable continuations for that agent, regardless of anchor or minionScope. Working outranks waiting; terminal, fenced and unregistered passive waits do not contribute. Disabled agents can retain truthful activity without claiming minion-scope coverage. On a failed status read activity is omitted, not assumed idle. This summary is presentation-only and never changes composer eligibility, recovery or cancellation scope. Ordinary unrelated chats are not minions; requested child anchors retain depth and appear once. Depth-two orphans without root metadata keep unknown roots. Context hydration remains bounded to the anchor plus 12 distinct minion sessions; session recovery and cancellation stay scoped.",
         "operationId": "getAgentOverview",
         "requestBody": {
           "required": true,
@@ -4807,9 +4854,11 @@
                     "items": {
                       "type": "string",
                       "enum": [
-                        "diagnostics:read"
+                        "diagnostics:read",
+                        "reporting:read"
                       ]
-                    }
+                    },
+                    "description": "Defaults to diagnostics:read when omitted. Send only reporting:read for Grafana."
                   },
                   "expiresAt": {
                     "type": [
@@ -10173,6 +10222,468 @@
           }
         }
       }
+    },
+    "/api/reporting/usage": {
+      "get": {
+        "tags": [
+          "Reporting"
+        ],
+        "summary": "Read cross-provider model usage by UTC bucket",
+        "operationId": "getReportingUsage",
+        "description": "Observed application usage covers direct OpenAI/compatible, Anthropic, Google chat, brain/conversation embeddings, Forge media jobs and native Codex/Claude/Gemini harness invocations. Historical coverage is partial (legacy OpenAI pool only). Observed application usage. Attempts are calls, Forge jobs, or native harness invocation aggregates as disclosed by units. Completed attempts remain visible while logical outcomes are pending. Bucket time is attempt finish, falling back to attempt start; requests without attempts use logical finish or start. Logical outcomes are current observations; distinct request counts can recur across buckets or groups. No token estimates. Legacy pool cutover IDs include in-flight requests and reconcile future receipts. No arbitrary result row cap.",
+        "parameters": [
+          {
+            "name": "from",
+            "in": "query",
+            "required": true,
+            "description": "Inclusive UTC lower bound.",
+            "schema": {
+              "type": "string",
+              "format": "date-time",
+              "pattern": "^(?!0000)\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,3})?Z$"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "required": true,
+            "description": "Exclusive UTC upper bound. Must be after from. Maximum span is 31 days for hour or 366 days for day.",
+            "schema": {
+              "type": "string",
+              "format": "date-time",
+              "pattern": "^(?!0000)\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,3})?Z$"
+            }
+          },
+          {
+            "name": "bucket",
+            "in": "query",
+            "required": true,
+            "description": "Fixed UTC bucket width. First or last bucket can be partial.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "hour",
+                "day"
+              ]
+            }
+          },
+          {
+            "name": "poolId",
+            "in": "query",
+            "description": "Exact provider-pool ID.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "pattern": "^(?!\\s)[^\\u0000-\\u001f\\u007f\\ufffd]+(?<!\\s)$"
+            }
+          },
+          {
+            "name": "model",
+            "in": "query",
+            "description": "Exact requested model ID.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "pattern": "^(?!\\s)[^\\u0000-\\u001f\\u007f\\ufffd]+(?<!\\s)$"
+            }
+          },
+          {
+            "name": "outcome",
+            "in": "query",
+            "description": "Logical request outcome.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "success",
+                "failed",
+                "cancelled",
+                "pending"
+              ]
+            }
+          },
+          {
+            "name": "agentId",
+            "in": "query",
+            "description": "Exact owning agent ID, when supplied by model resolution.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "pattern": "^(?!\\s)[^\\u0000-\\u001f\\u007f\\ufffd]+(?<!\\s)$"
+            }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "description": "Physical protocol family: openai-compatible, anthropic, google.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "pattern": "^(?!\\s)[^\\u0000-\\u001f\\u007f\\ufffd]+(?<!\\s)$"
+            }
+          },
+          {
+            "name": "connectionId",
+            "in": "query",
+            "description": "Physical serving connection ID, including pool member IDs.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "pattern": "^(?!\\s)[^\\u0000-\\u001f\\u007f\\ufffd]+(?<!\\s)$"
+            }
+          },
+          {
+            "name": "api",
+            "in": "query",
+            "description": "Physical API mode; historical rows use legacy-openai-pool.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "pattern": "^(?!\\s)[^\\u0000-\\u001f\\u007f\\ufffd]+(?<!\\s)$"
+            }
+          },
+          {
+            "name": "groupBy",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "none",
+                "source",
+                "agentId",
+                "model",
+                "poolId",
+                "connectionId",
+                "provider",
+                "api",
+                "outcome",
+                "attemptOutcome",
+                "workload",
+                "unit"
+              ]
+            }
+          },
+          {
+            "name": "source",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "shared-boundary",
+                "legacy-openai-pool"
+              ]
+            }
+          },
+          {
+            "name": "attemptOutcome",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "success",
+                "failure",
+                "cancelled",
+                "timeout"
+              ]
+            }
+          },
+          {
+            "name": "workload",
+            "in": "query",
+            "description": "Workload: chat, brain-embedding, conversation-embedding, embedding, forge or native-minion.",
+            "schema": {
+              "type": "string",
+              "maxLength": 256
+            }
+          }
+        ],
+        "security": [
+          {
+            "ReportingBearer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Aggregate rows. An empty selection yields an empty rows array.",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReportingUsage"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/InvalidReportingQuery"
+          },
+          "401": {
+            "$ref": "#/components/responses/ReportingTokenRequired"
+          },
+          "403": {
+            "$ref": "#/components/responses/ErrorResponse"
+          },
+          "503": {
+            "$ref": "#/components/responses/ReportingUnavailable"
+          }
+        }
+      }
+    },
+    "/api/reporting/runs": {
+      "get": {
+        "tags": [
+          "Reporting"
+        ],
+        "summary": "Read terminal agent run summaries by UTC bucket",
+        "operationId": "getReportingRuns",
+        "description": "Uses the persisted agent-run completion feed and groups by completion time. Covers retained terminal receipts, including failure and cancellation. Empty buckets are omitted. Hourly results have at most 745 rows, daily at most 367.",
+        "parameters": [
+          {
+            "name": "from",
+            "in": "query",
+            "required": true,
+            "description": "Inclusive UTC lower bound.",
+            "schema": {
+              "type": "string",
+              "format": "date-time",
+              "pattern": "^(?!0000)\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,3})?Z$"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "required": true,
+            "description": "Exclusive UTC upper bound. Must be after from. Maximum span is 31 days for hour or 366 days for day.",
+            "schema": {
+              "type": "string",
+              "format": "date-time",
+              "pattern": "^(?!0000)\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,3})?Z$"
+            }
+          },
+          {
+            "name": "bucket",
+            "in": "query",
+            "required": true,
+            "description": "Fixed UTC bucket width. First or last bucket can be partial.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "hour",
+                "day"
+              ]
+            }
+          },
+          {
+            "name": "agentId",
+            "in": "query",
+            "description": "Exact agent ID.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "pattern": "^(?!\\s)[^\\u0000-\\u001f\\u007f\\ufffd]+(?<!\\s)$"
+            }
+          },
+          {
+            "name": "origin",
+            "in": "query",
+            "description": "Run origin.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "operator",
+                "background",
+                "agent",
+                "mod"
+              ]
+            }
+          },
+          {
+            "name": "outcome",
+            "in": "query",
+            "description": "Terminal outcome.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "completed",
+                "failed",
+                "cancelled"
+              ]
+            }
+          }
+        ],
+        "security": [
+          {
+            "ReportingBearer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Aggregate rows. An empty selection yields an empty rows array.",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReportingRuns"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/InvalidReportingQuery"
+          },
+          "401": {
+            "$ref": "#/components/responses/ReportingTokenRequired"
+          },
+          "403": {
+            "$ref": "#/components/responses/ErrorResponse"
+          },
+          "503": {
+            "$ref": "#/components/responses/ReportingUnavailable"
+          }
+        }
+      }
+    },
+    "/api/reporting/tasks": {
+      "get": {
+        "tags": [
+          "Reporting"
+        ],
+        "summary": "Read task board current status counts",
+        "operationId": "getReportingTasks",
+        "description": "Snapshot of current task board rows grouped by current status. When both bounds are supplied, select tasks by creation time and still return their current status. Includes current rows whose UI archive projection is active. Statuses without matching tasks are omitted.",
+        "parameters": [
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Inclusive creation-time lower bound. Supply with to.",
+            "schema": {
+              "type": "string",
+              "format": "date-time",
+              "pattern": "^(?!0000)\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,3})?Z$"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Exclusive creation-time upper bound. Supply with from. Maximum span is 366 days.",
+            "schema": {
+              "type": "string",
+              "format": "date-time",
+              "pattern": "^(?!0000)\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,3})?Z$"
+            }
+          },
+          {
+            "name": "projectId",
+            "in": "query",
+            "description": "Exact current project ID.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "pattern": "^(?!\\s)[^\\u0000-\\u001f\\u007f\\ufffd]+(?<!\\s)$"
+            }
+          },
+          {
+            "name": "assignedAgentId",
+            "in": "query",
+            "description": "Exact current assignee agent ID.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "pattern": "^(?!\\s)[^\\u0000-\\u001f\\u007f\\ufffd]+(?<!\\s)$"
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "description": "Current task status.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "backlog",
+                "todo",
+                "in_progress",
+                "review",
+                "done",
+                "cancelled",
+                "parked"
+              ]
+            }
+          },
+          {
+            "name": "priority",
+            "in": "query",
+            "description": "Current task priority.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "critical",
+                "high",
+                "normal",
+                "low"
+              ]
+            }
+          }
+        ],
+        "security": [
+          {
+            "ReportingBearer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Aggregate rows. An empty selection yields an empty rows array.",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "private, no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReportingTasks"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/InvalidReportingQuery"
+          },
+          "401": {
+            "$ref": "#/components/responses/ReportingTokenRequired"
+          },
+          "403": {
+            "$ref": "#/components/responses/ErrorResponse"
+          },
+          "503": {
+            "$ref": "#/components/responses/ReportingUnavailable"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -11549,6 +12060,89 @@
             }
           }
         }
+      },
+      "InvalidReportingQuery": {
+        "description": "Invalid date, bucket, range or filter, or an unknown, duplicate or empty parameter.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "ok",
+                "error"
+              ],
+              "properties": {
+                "ok": {
+                  "type": "boolean",
+                  "const": false
+                },
+                "error": {
+                  "type": "string",
+                  "const": "invalid_reporting_query"
+                }
+              }
+            }
+          }
+        }
+      },
+      "ReportingTokenRequired": {
+        "description": "Bearer credentials are required, including on installations with UI authentication disabled.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "ok",
+                "error"
+              ],
+              "properties": {
+                "ok": {
+                  "type": "boolean",
+                  "const": false
+                },
+                "error": {
+                  "type": "string",
+                  "const": "reporting_token_required"
+                }
+              }
+            }
+          }
+        },
+        "headers": {
+          "WWW-Authenticate": {
+            "schema": {
+              "type": "string",
+              "const": "Bearer"
+            }
+          }
+        }
+      },
+      "ReportingUnavailable": {
+        "description": "Reporting could not complete because the database was unavailable, the query reached its limit, or reporting capacity was busy.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "ok",
+                "error"
+              ],
+              "properties": {
+                "ok": {
+                  "type": "boolean",
+                  "const": false
+                },
+                "error": {
+                  "type": "string",
+                  "const": "reporting_unavailable"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "schemas": {
@@ -11587,6 +12181,18 @@
           },
           "executionEnvironment": {
             "$ref": "#/components/schemas/AgentExecutionEnvironment"
+          },
+          "executionTargets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AgentExecutionTarget"
+            },
+            "description": "Authoritative replacement of assignments. IDs must be distinct. Empty list restores the implicit local agent workspace default. Legacy executionEnvironment PATCH updates only the current default and preserves extra assignments; null with multiple targets is rejected."
+          },
+          "defaultExecutionTargetId": {
+            "type": "string",
+            "minLength": 1,
+            "description": "ID of an assigned target; default for an empty list is \"default\". Required for multiple targets unless the existing default remains assigned."
           }
         },
         "additionalProperties": false
@@ -11615,12 +12221,24 @@
           },
           "executionEnvironment": {
             "$ref": "#/components/schemas/AgentExecutionEnvironment"
+          },
+          "executionTargets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AgentExecutionTarget"
+            },
+            "description": "Authoritative replacement of assignments. IDs must be distinct. Empty list restores the implicit local agent workspace default. Legacy executionEnvironment PATCH updates only the current default and preserves extra assignments; null with multiple targets is rejected."
+          },
+          "defaultExecutionTargetId": {
+            "type": "string",
+            "minLength": 1,
+            "description": "ID of an assigned target; default for an empty list is \"default\". Required for multiple targets unless the existing default remains assigned."
           }
         },
         "additionalProperties": false
       },
       "AgentExecutionEnvironment": {
-        "description": "Default execution host and working directory. Use null to clear an assignment.",
+        "description": "Compatibility view derived from the default assignment. Historical single assignments promote to ID \"default\". Null retains the implicit local agent workspace. Legacy PATCH updates the default only; null with multiple assignments requires an explicit executionTargets replacement.",
         "oneOf": [
           {
             "type": "null"
@@ -12577,6 +13195,11 @@
           "sessionId": {
             "type": "string"
           },
+          "activity": {
+            "type": "string",
+            "enum": ["working", "waiting", "idle"],
+            "description": "Agent-wide runtime activity, independent of the requested session and minion scope. Working means live admitted execution in any session and takes precedence over waiting. Waiting means an authorized durable continuation remains pending, including external waits, queued resumes and undelivered background reports. Terminal, cancelled, fenced and unregistered passive waits do not contribute. Session-row statuses, foreground admission, recovery and cancellation remain session-scoped. Optional for compatibility with older servers; an absent field is not evidence of agent-wide idleness."
+          },
           "agents": {
             "type": "array",
             "items": {
@@ -12722,14 +13345,38 @@
             "description": "Passive background work for the exact requested agent and session generation. Not a foreground run. Pending receipts expose cancelRunId for the existing chat cancel route; claimed execution uses the normal run lifecycle.",
             "items": {
               "type": "object",
-              "required": ["id", "agentId", "sessionId", "kind", "status"],
+              "required": [
+                "id",
+                "agentId",
+                "sessionId",
+                "kind",
+                "status"
+              ],
               "properties": {
-                "id": { "type": "string", "description": "Stable across chained waits and resumed execution." },
-                "agentId": { "type": "string" },
-                "sessionId": { "type": "string" },
-                "originRunId": { "type": "string" },
-                "stageId": { "type": "string", "description": "Current receipt ID; id remains the stable chain root." },
-                "cancelRunId": { "type": ["string", "null"], "description": "Pending receipt ID accepted by POST /api/chat/{runId}/cancel with body.agentId; null after claim." },
+                "id": {
+                  "type": "string",
+                  "description": "Stable across chained waits and resumed execution."
+                },
+                "agentId": {
+                  "type": "string"
+                },
+                "sessionId": {
+                  "type": "string"
+                },
+                "originRunId": {
+                  "type": "string"
+                },
+                "stageId": {
+                  "type": "string",
+                  "description": "Current receipt ID; id remains the stable chain root."
+                },
+                "cancelRunId": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "Pending receipt ID accepted by POST /api/chat/{runId}/cancel with body.agentId; null after claim."
+                },
                 "recovery": {
                   "anyOf": [
                     {
@@ -12791,13 +13438,51 @@
                     }
                   ]
                 },
-                "kind": { "type": "string", "enum": ["mod", "github"] },
-                "modId": { "type": "string" },
-                "status": { "type": "string", "enum": ["waiting", "running"] },
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "mod",
+                    "github"
+                  ]
+                },
+                "modId": {
+                  "type": "string"
+                },
+                "status": {
+                  "type": "string",
+                  "enum": [
+                    "waiting",
+                    "running"
+                  ]
+                },
                 "progress": {
                   "type": "array",
-                  "items": { "type": "object", "additionalProperties": true },
-                  "description": "Bounded tool activity identities and status; no checkpoint or raw tool payloads."
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": true
+                  },
+                  "description": "Public tool identities/status, explicit Minion labels/outcomes and actual runtime stages; excludes checkpoint, raw tool arguments/output, provider thoughts and partial model text."
+                },
+                "executionRunId": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "Exact current isolated continuation identity; null before claim. Does not make this a foreground run."
+                },
+                "executionSessionId": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "Exact current isolated continuation identity; null before claim. Does not make this a foreground run."
+                },
+                "subagents": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/SubagentTreeEntry"
+                  },
+                  "description": "Exact execution-chain Minions, including terminal outcomes and nested descendants, scoped to the requested origin generation. Recorded lineage is not reparented."
                 }
               },
               "additionalProperties": false
@@ -19194,6 +19879,7 @@
         "required": [
           "ok",
           "generation",
+          "holdMain",
           "inputs"
         ],
         "properties": {
@@ -19209,6 +19895,10 @@
             "items": {
               "$ref": "#/components/schemas/ChatInput"
             }
+          },
+          "holdMain": {
+            "type": "boolean",
+            "description": "Current-generation main queue hold, independent of whether any inputs exist. Stop sets it; an explicitly resumed queue or an admitted ordinary foreground turn with no pending main inputs clears it."
           }
         },
         "additionalProperties": false
@@ -23875,6 +24565,529 @@
         },
         "additionalProperties": false,
         "description": "Compact canonical list projection. Execution and toolHistory match detail, without loading traces, tool output, response prose, or detail packets."
+      },
+      "ReportingUsageRow": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "bucket",
+          "requests",
+          "successes",
+          "failures",
+          "cancellations",
+          "attempts",
+          "retries",
+          "inputTokens",
+          "outputTokens",
+          "cachedTokens",
+          "inputKnownAttempts",
+          "outputKnownAttempts",
+          "cachedKnownAttempts",
+          "dimension",
+          "unfinishedAttempts",
+          "successfulAttempts",
+          "failedAttempts",
+          "cancelledAttempts",
+          "timeoutAttempts",
+          "cacheWriteKnownAttempts",
+          "reasoningKnownAttempts",
+          "averageAttemptDurationMs",
+          "cacheWriteTokens",
+          "reasoningTokens",
+          "pendingRequests",
+          "physicalCalls",
+          "forgeJobs",
+          "nativeInvocations",
+          "totalKnownAttempts",
+          "totalTokens"
+        ],
+        "properties": {
+          "bucket": {
+            "type": "string",
+            "format": "date-time",
+            "description": "UTC bucket start. Can precede from if the first bucket is partial."
+          },
+          "requests": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "successes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "failures": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "cancellations": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "attempts": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "retries": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Attempts with an attempt number greater than one."
+          },
+          "inputTokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Sum across known attempts. Null when no attempts reported this field."
+          },
+          "outputTokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Sum across known attempts. Null when no attempts reported this field."
+          },
+          "cachedTokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Sum across known attempts. Null when no attempts reported this field."
+          },
+          "inputKnownAttempts": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "outputKnownAttempts": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "cachedKnownAttempts": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "dimension": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Value of selected groupBy; null for none or unknown attribution."
+          },
+          "unfinishedAttempts": {
+            "type": "number",
+            "minimum": 0
+          },
+          "successfulAttempts": {
+            "type": "number",
+            "minimum": 0
+          },
+          "failedAttempts": {
+            "type": "number",
+            "minimum": 0
+          },
+          "cancelledAttempts": {
+            "type": "number",
+            "minimum": 0
+          },
+          "timeoutAttempts": {
+            "type": "number",
+            "minimum": 0
+          },
+          "cacheWriteKnownAttempts": {
+            "type": "number",
+            "minimum": 0
+          },
+          "reasoningKnownAttempts": {
+            "type": "number",
+            "minimum": 0
+          },
+          "averageAttemptDurationMs": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "cacheWriteTokens": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "reasoningTokens": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "pendingRequests": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "physicalCalls": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "forgeJobs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "nativeInvocations": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "totalKnownAttempts": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "totalTokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          }
+        }
+      },
+      "ReportingUsage": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "ok",
+          "coverage",
+          "from",
+          "to",
+          "bucket",
+          "rows",
+          "recordingStartedAt",
+          "historicalCoverage",
+          "groupBy",
+          "accountingTime",
+          "units",
+          "coverageNotes"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "const": true
+          },
+          "coverage": {
+            "type": "string",
+            "const": "shared-model-dispatch-ledger"
+          },
+          "from": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "to": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "bucket": {
+            "type": "string",
+            "enum": [
+              "hour",
+              "day"
+            ]
+          },
+          "rows": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReportingUsageRow"
+            }
+          },
+          "recordingStartedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "historicalCoverage": {
+            "type": "string",
+            "const": "legacy-openai-pool-only"
+          },
+          "groupBy": {
+            "type": "string",
+            "enum": [
+              "none",
+              "source",
+              "agentId",
+              "model",
+              "poolId",
+              "connectionId",
+              "provider",
+              "api",
+              "outcome",
+              "attemptOutcome",
+              "workload",
+              "unit"
+            ]
+          },
+          "accountingTime": {
+            "type": "string",
+            "const": "attempt-finished-else-started"
+          },
+          "units": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "coverageNotes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "ReportingRunsRow": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "bucket",
+          "runs",
+          "completed",
+          "failed",
+          "cancelled",
+          "averageDurationMs"
+        ],
+        "properties": {
+          "bucket": {
+            "type": "string",
+            "format": "date-time",
+            "description": "UTC bucket start. Can precede from if the first bucket is partial."
+          },
+          "runs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "completed": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "failed": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "cancelled": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "averageDurationMs": {
+            "type": "number",
+            "minimum": 0
+          }
+        }
+      },
+      "ReportingRuns": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "ok",
+          "coverage",
+          "from",
+          "to",
+          "bucket",
+          "rows"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "const": true
+          },
+          "coverage": {
+            "type": "string",
+            "const": "agent-run-completion-feed"
+          },
+          "from": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "to": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "bucket": {
+            "type": "string",
+            "enum": [
+              "hour",
+              "day"
+            ]
+          },
+          "rows": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReportingRunsRow"
+            },
+            "maxItems": 745
+          }
+        }
+      },
+      "ReportingTasksRow": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "status",
+          "count"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "backlog",
+              "todo",
+              "in_progress",
+              "review",
+              "done",
+              "cancelled",
+              "parked"
+            ]
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "ReportingTasks": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "ok",
+          "coverage",
+          "from",
+          "to",
+          "asOf",
+          "rows"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "const": true
+          },
+          "coverage": {
+            "type": "string",
+            "const": "current-task-board"
+          },
+          "from": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "to": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "asOf": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "rows": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReportingTasksRow"
+            },
+            "maxItems": 7
+          }
+        }
+      },
+      "AgentExecutionTarget": {
+        "description": "Stable assigned execution target. Remote paths use target OS semantics. A provider/target pair may occur only once; local may occur only once.",
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/AgentLocalExecutionTarget"
+          },
+          {
+            "$ref": "#/components/schemas/AgentRemoteExecutionTarget"
+          }
+        ]
+      },
+      "AgentLocalExecutionTarget": {
+        "type": "object",
+        "required": [
+          "id",
+          "kind",
+          "workspaceRoot"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9._-]{1,96}$"
+          },
+          "kind": {
+            "const": "local"
+          },
+          "workspaceRoot": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Absolute path on this target; remote Windows drive and UNC paths are preserved."
+          }
+        },
+        "additionalProperties": false
+      },
+      "AgentRemoteExecutionTarget": {
+        "type": "object",
+        "required": [
+          "id",
+          "kind",
+          "workspaceRoot",
+          "providerId",
+          "targetId"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9._-]{1,96}$"
+          },
+          "kind": {
+            "const": "remote"
+          },
+          "workspaceRoot": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Absolute path on this target; remote Windows drive and UNC paths are preserved."
+          },
+          "providerId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "targetId": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "additionalProperties": false
+      },
+      "ChatQueueResumeRequest": {
+        "type": "object",
+        "description": "Explicitly resume the selected session main queue, including an empty hold. Requires the current generation returned by GET to fence reset races.",
+        "properties": {
+          "agentId": {
+            "type": "string"
+          },
+          "sessionId": {
+            "type": "string",
+            "default": "default"
+          },
+          "generation": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991,
+            "description": "Current session reset generation; required for session-level resume."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "generation"
+        ]
       }
     },
     "securitySchemes": {
@@ -23883,6 +25096,11 @@
         "in": "header",
         "name": "X-Hub-Signature-256",
         "description": "sha256=<64 hexadecimal digits>: HMAC-SHA256 over the exact raw request bytes using the effective Settings secret or optional BURROW_GITHUB_WEBHOOK_SECRET environment override. Not a UI session, bearer token, or literal API key. Recompute for each delivery; do not paste the secret here."
+      },
+      "ReportingBearer": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Operator-created Burrow API token with the reporting:read scope."
       }
     }
   },

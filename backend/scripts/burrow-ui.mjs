@@ -149,6 +149,8 @@ import { createAgentRoutes } from './ui/agent-routes.mjs';
 import { createSessionRoutes } from './ui/session-routes.mjs';
 import { createGeneralSettingsRoutes } from './ui/general-settings-routes.mjs';
 import { createObservabilityRoutes } from './ui/observability-routes.mjs';
+import { createReportingRoutes, reportingOperation } from './ui/reporting-routes.mjs';
+import { createPostgresReporting } from '../src/postgres-reporting.mjs';
 import { createScheduledChannelRoutes } from './ui/scheduled-channel-routes.mjs';
 import { createAuthRoutes } from './ui/auth-routes.mjs';
 import { createChatRoutes } from './ui/chat-routes.mjs';
@@ -781,6 +783,7 @@ function bearerToken(req) {
 function apiTokenScopeForRequest(req, url) {
   if (req.method !== 'GET') return null;
   const pathname = url.pathname;
+  if (pathname.startsWith('/api/reporting/')) return reportingOperation(req.method, pathname) ? 'reporting:read' : null;
   // Complete prompt records are an operator or agent diagnostic action, not
   // part of the general-purpose external diagnostics token projection.
   if (pathname.startsWith('/api/traces/') && pathname.endsWith('/provider-requests')) return null;
@@ -1496,8 +1499,11 @@ async function agentOverview(body = {}) {
       ? body.sessions[agent.id].trim()
       : 'default';
     const base = { agent, identity: identitiesByAgentId.get(agent.id) || null, sessionId, selection: await modelsStore().modelSelection(agent.id) };
-    if (!agent.enabled) return { ...base, status: { agents: [] }, contexts: {} };
     try {
+      if (!agent.enabled) {
+        const activity = await postgresApplication.stores.conversations.agentActivity({ agentId: agent.id });
+        return { ...base, status: { activity, agents: [] }, contexts: {} };
+      }
       const agentRuntime = await resolveAgentRuntime(agent.id);
       const [status, runtime] = await Promise.all([
         agentStatusForSession(sessionId, agentRuntime, { minionScope: body.minionScope }),
@@ -1536,10 +1542,11 @@ async function agentOverview(body = {}) {
 
 async function agentStatusForSession(sessionId = 'default', agentRuntime = null, { minionScope = 'session' } = {}) {
   agentRuntime ||= await resolveAgentRuntime();
-  const [records, metadata, settings] = await Promise.all([
+  const [records, metadata, settings, activity] = await Promise.all([
     listSubagentSummaries(agentRuntime),
     postgresApplication.stores.conversations.getMetadata({ agentId: agentRuntime.agentId, sessionId }),
     readMinionSettings(metadataStore(), agentRuntime.agentId),
+    postgresApplication.stores.conversations.agentActivity({ agentId: agentRuntime.agentId }),
   ]);
   const requested = sessionMinionAncestry({ sessionId, metadata, maxDepth: settings.maxDepth });
   const agentRuns = [...activeChatRuns.values()].filter(run => run.agentId === agentRuntime.agentId);
@@ -1577,6 +1584,7 @@ async function agentStatusForSession(sessionId = 'default', agentRuntime = null,
   return {
     sessionId,
     minionScope,
+    activity,
     agents: [
       child ? { ...rowFor(child), ...ancestry } : {
         ...ancestry,
@@ -1681,6 +1689,7 @@ const generalSettingsRoute = createGeneralSettingsRoutes({ readJsonBody, sendJso
 const observabilityRoute = createObservabilityRoutes({ providerPoolMetrics: () => postgresApplication.stores.models.providerPoolMetrics.summary(), readJsonBody, sendJson, validateBoundaryBody, runtimeStatus, runtimeMetrics, anthropicOauthUsage, anthropicResetInventory, activateAnthropicFullReset, openaiOauthUsage, openaiResetCredits, consumeOpenaiResetCredit, currentActiveChatRunSummaries, selectedAgentRuntime, resolveAgentRuntime, listWorkspaceFiles, readWorkspaceFile, writeWorkspaceFile, listTraces, runtimeConfig, traceRootForRun, readProviderRequestHistory, resolveAgentContext, conversationStore: postgresApplication.stores.conversations, summarizeTrace, authorityExplanationFromTraceSummary, projectRoot });
 const scheduledChannelRoute = createScheduledChannelRoutes({ readJsonBody, sendJson, validateBoundaryBody, withScheduledJobs, scheduler, listGroupChannels, createGroupChannel, readGroupChannelTurns, groupChannelRuns, startGroupChannelMessage, cancelGroupChannelRun, runtimeDataRoot, conversationStore: postgresApplication.stores.conversations });
 const authRoute = createAuthRoutes({ serverLogger, runtimeConfig, oidcLoginUrl, setOidcStateCookie, completeOidcCallback, sendOidcSessionCookie, clearOidcCookies, oidcCookieClearHeader, oidcSessionFromRequest, sendJson });
+const reportingRoute = createReportingRoutes({ reporting: createPostgresReporting(postgresApplication.pool), sendJson, authorizeRequest, bearerToken, serverLogger });
 const chatRoute = createChatRoutes({ handleChat, readJsonBody, sendJson, selectedAgentRuntime, cancelChatRun, steerChatRun, listChatSteering, chatInputs });
 const modsRuntimeRoot = process.env.BURROW_RUNTIME_ROOT || process.env.BURROW_DATA_ROOT || '/mnt/local/burrow';
 const modAuthority = createModAuthority({ repositoryFactory: postgresApplication.modDistributionRepositoryFactory });
@@ -1855,6 +1864,7 @@ async function handleRequest(req, res) {
     const origin = `${url.protocol}//${url.host}`;
     if (!internal && await applyApiCors(req, res, url)) return;
     if (internal && req.method === 'OPTIONS') { res.writeHead(204); return res.end(); }
+    if (url.pathname.startsWith('/api/reporting/') && await reportingRoute({ req, res, url, internal })) return;
     try { if (await authRoute({ req, res, url, origin })) return; }
     catch (error) { req.operationalFailureLogged = true; throw error; } // Auth routes already emit safe auth.failure.
     if (req.method === 'GET' && (url.pathname === '/health' || url.pathname === '/api/health')) return sendJson(res, 200, { ok: true, runtime: 'burrow', version: releaseVersion, buildIdentity: healthBuildIdentity, ...(healthReleaseProvenance ? { releaseProvenance: healthReleaseProvenance } : {}), ...(process.env.BURROW_SMOKE_TOKEN && req.headers['x-burrow-smoke-token'] === process.env.BURROW_SMOKE_TOKEN ? { smokeToken: process.env.BURROW_SMOKE_TOKEN } : {}) });

@@ -3,7 +3,13 @@ import { modelSelectionWriteVersion } from './useModelSelectionWriter';
 import { chatAgents } from './agentCatalog';
 import { minionOutcome } from './minionOutcome';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { api, type AgentStatus, type ContextStatus, type RuntimeAgent } from './api';
+import {
+  api,
+  type AgentActivity,
+  type AgentStatus,
+  type ContextStatus,
+  type RuntimeAgent,
+} from './api';
 import type { Agent, ContextDetails, SavedProvider, Subagent } from './types';
 import { usePolling, type IsPollingCancelled } from './usePolling';
 import { childStreamId } from './useRuntimeSelection';
@@ -32,7 +38,7 @@ type AgentOverviewEntry = {
   identity?: AgentIdentity | null;
   sessionId: string;
   selection: ModelSelection;
-  status: { agents: AgentStatus[]; minionScope?: 'agent' | 'session' };
+  status: { agents: AgentStatus[]; minionScope?: 'agent' | 'session'; activity?: AgentActivity };
   contexts: Record<string, ContextStatus>;
   error?: string;
 };
@@ -59,7 +65,7 @@ const asAgent = (entry: AgentOverviewEntry): Agent => ({
   targetName: entry.agent.modAgent ? undefined : 'Local',
   name: entry.identity?.name || entry.agent.name,
   avatar: entry.identity?.avatar || avatarFor(entry.agent),
-  activity: entry.agent.enabled ? 'Idle' : 'Disabled',
+  activity: overviewActivity(entry),
   context: null,
   contextConfig: entry.agent.contextConfig,
   provider: '',
@@ -72,6 +78,8 @@ const asAgent = (entry: AgentOverviewEntry): Agent => ({
   files: [],
   subagents: [],
   executionEnvironment: entry.agent.executionEnvironment ?? null,
+  executionTargets: entry.agent.executionTargets,
+  defaultExecutionTargetId: entry.agent.defaultExecutionTargetId,
 });
 
 export function formatAgentActivity(status?: string) {
@@ -80,6 +88,14 @@ export function formatAgentActivity(status?: string) {
     .replace(/[-_]+/g, ' ')
     .toLowerCase()
     .replace(/\b\w/g, (letter) => letter.toUpperCase());
+}
+
+function overviewActivity(entry: AgentOverviewEntry, fallback?: string) {
+  if (!entry.agent.enabled) return 'Disabled';
+  // A failed entry is not a successful legacy response without activity. Its
+  // empty status list (or partial status data) cannot establish current activity.
+  if (entry.error) return 'Unknown';
+  return formatAgentActivity(entry.status.activity ?? fallback);
 }
 
 function contextDetails(status: ContextStatus): ContextDetails {
@@ -254,7 +270,7 @@ export function useRuntimeAgents({
           if (anchorChangedInFlight)
             return {
               ...(oldAgent ?? asAgent(entry)),
-              activity: entry.agent.enabled ? 'Unknown' : 'Disabled',
+              activity: overviewActivity(entry, 'unknown'),
               context: null,
               contextDetails: undefined,
               minionScope: 'session',
@@ -361,9 +377,7 @@ export function useRuntimeAgents({
             : 'current';
           return {
             ...configured,
-            activity: entry.agent.enabled
-              ? formatAgentActivity(parentStatus?.status?.toLowerCase())
-              : 'Disabled',
+            activity: overviewActivity(entry, parentStatus?.status),
             context: contextPercent(parentContext),
             contextDetails: contextDetails(parentContext),
             minionScope: !entry.error && entry.status.minionScope === 'agent' ? 'agent' : 'session',

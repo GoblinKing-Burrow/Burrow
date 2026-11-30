@@ -1,4 +1,8 @@
-import type { BackgroundRuntimeActivity } from './chatActivityProjection';
+import {
+  projectBackgroundMinions,
+  type BackgroundMinion,
+  type BackgroundRuntimeActivity,
+} from './chatActivityProjection';
 import { BackgroundActivityCard } from './BackgroundActivityCard';
 import { contextReport } from './contextReport';
 import type { ChatInput } from './chatInputs';
@@ -33,6 +37,7 @@ type ChatTranscriptProps = {
   onPromote?: (id: string, text: string) => void;
   onInputAction?: (id: string, action: 'cancel' | 'resume') => void;
   inputActionPending?: string;
+  showInputResume?: boolean;
   selected: Agent | Subagent;
   parent: Agent;
   agents?: Agent[];
@@ -58,6 +63,7 @@ type ChatTranscriptProps = {
   runtimeUserMessageMetadata?: SessionTurn['metadata'];
   runtimeChildActivities?: ToolActivity[];
   backgroundActivities?: BackgroundRuntimeActivity[];
+  onOpenBackgroundMinion?: (child: BackgroundMinion) => void;
   attachmentAgentId?: string;
 };
 
@@ -89,13 +95,22 @@ export const ChatTranscript = memo(function ChatTranscript({
   runtimeUserMessageMetadata,
   runtimeChildActivities = [],
   backgroundActivities = noBackgroundActivities,
+  onOpenBackgroundMinion,
   attachmentAgentId,
   chatInputs = [],
   onPromote,
   onInputAction,
   inputActionPending,
+  showInputResume,
 }: ChatTranscriptProps) {
   const isSubagent = 'stream' in selected;
+  const agentId = attachmentAgentId ?? parent.resourceId ?? parent.id;
+  function recordedMinions(turn: SessionTurn) {
+    const children = turn.role === 'assistant' && turn.metadata?.workflowFollowThrough?.subagents;
+    return children
+      ? projectBackgroundMinions(children, agentId).filter((child) => child.tone !== 'pending')
+      : undefined;
+  }
   const messages = turns.filter(
     (turn) =>
       (turn.type === 'message' ||
@@ -111,6 +126,7 @@ export const ChatTranscript = memo(function ChatTranscript({
           chatTerminalMetadata(turn.metadata)?.terminalStatus !== 'completed') ||
         turn.metadata?.attachments?.length ||
         turn.metadata?.outputArtifacts?.length ||
+        recordedMinions(turn)?.length ||
         (turn.role === 'assistant' &&
           turn.metadata?.kind === 'context-command-report' &&
           contextReport(turn.metadata.contextReport))) &&
@@ -181,6 +197,7 @@ export const ChatTranscript = memo(function ChatTranscript({
           turn.metadata?.progress ||
             turn.metadata?.toolActivity ||
             turn.content ||
+            recordedMinions(turn)?.length ||
             chatTerminalMetadata(turn.metadata),
         ),
     );
@@ -190,8 +207,14 @@ export const ChatTranscript = memo(function ChatTranscript({
   const visibleBackgroundActivities = backgroundActivities.filter(
     // Only suppress the passive card when the initiating sender still renders
     // its own live card. A stale/empty run must not hide the durable receipt.
-    ({ originRunId }) =>
-      !(showLiveAssistantTurn && activeActivity && activeRunId && originRunId === activeRunId),
+    ({ originRunId, waiting }) =>
+      !(
+        waiting &&
+        showLiveAssistantTurn &&
+        activeActivity &&
+        activeRunId &&
+        originRunId === activeRunId
+      ),
   );
   // An externally started task run can reach this destination session before
   // its first durable turn. Keep the live run visible instead of replacing it
@@ -287,6 +310,7 @@ export const ChatTranscript = memo(function ChatTranscript({
                 ? `${senderName} → ${recipientName}`
                 : selected.name;
               const persistedActivity = turn.metadata?.toolActivity;
+              const followThroughMinions = recordedMinions(turn);
               const isPersistedTerminalTurn =
                 turn.role === 'assistant' &&
                 turn.runId === activeRunId &&
@@ -294,6 +318,7 @@ export const ChatTranscript = memo(function ChatTranscript({
                   turn.metadata?.progress ||
                     persistedActivity ||
                     turn.content ||
+                    followThroughMinions?.length ||
                     chatTerminalMetadata(turn.metadata),
                 );
               return (
@@ -305,6 +330,7 @@ export const ChatTranscript = memo(function ChatTranscript({
                   onPromote={onPromote}
                   onInputAction={onInputAction}
                   inputActionPending={inputActionPending}
+                  showInputResume={showInputResume}
                   key={`${turn.runId ?? 'turn'}-${index}`}
                   side={
                     turn.role === 'user' || (isAgentMessage && !fromCurrentAgent)
@@ -335,6 +361,10 @@ export const ChatTranscript = memo(function ChatTranscript({
                           ? activeActivity
                           : activityByRun.get(turn.runId ?? '')))
                       : undefined
+                  }
+                  followThroughMinions={followThroughMinions}
+                  onOpenBackgroundMinion={
+                    followThroughMinions?.length ? onOpenBackgroundMinion : undefined
                   }
                   progress={turn.role === 'assistant' ? turn.metadata?.progress : undefined}
                   terminal={
@@ -375,7 +405,11 @@ export const ChatTranscript = memo(function ChatTranscript({
             {visibleBackgroundActivities.length > 0 && (
               <section aria-label="Background runtime actions">
                 {visibleBackgroundActivities.map((row) => (
-                  <BackgroundActivityCard key={row.id} row={row} />
+                  <BackgroundActivityCard
+                    key={row.id}
+                    row={row}
+                    onOpenMinion={onOpenBackgroundMinion}
+                  />
                 ))}
               </section>
             )}

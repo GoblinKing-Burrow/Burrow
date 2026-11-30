@@ -26,8 +26,8 @@ import { ownerPanelModId, ownerPanelsForAgents } from './app/panelRegistry';
 import { useAgentRailPreferences } from './app/useAgentRailPreferences';
 import { useAppTabs } from './app/useAppTabs';
 import { useRuntimeDashboard } from './app/useRuntimeDashboard';
-import { formatAgentActivity, useRuntimeAgents } from './app/useRuntimeAgents';
-import { useRuntimeSelection } from './app/useRuntimeSelection';
+import { useRuntimeAgents } from './app/useRuntimeAgents';
+import { childStreamId, useRuntimeSelection } from './app/useRuntimeSelection';
 import {
   AgentsPanel,
   SystemPanel,
@@ -37,6 +37,7 @@ import {
 import { RightRail } from './features/panels/RightRail';
 import { AccountStatus } from './features/panels/AccountStatus';
 import { Chat } from './features/chat/ChatPage';
+import type { BackgroundMinion } from './features/chat/chatActivityProjection';
 import { ChatModelSelector } from './features/chat/ChatModelSelector';
 import { Editor } from './features/chat/WorkspaceEditor';
 import { useChatRun } from './features/chat/useChatRun';
@@ -290,7 +291,6 @@ function AppContent() {
   } = useRuntimeDashboard({ setAgents, runtimeProviders, reportError });
   const visibleTabs = tabs;
   const activeTab = visibleTabs.find((tab) => tab.id === activeTabId) ?? visibleTabs[0];
-  const railAgents = availableAgents;
   // The NDJSON stream is the authority for a live run. Polling traces here used
   // to race the stream and replace its tool card with stale snapshots.
   const selectAgent = (agent: Agent) => {
@@ -319,6 +319,43 @@ function AppContent() {
     // rail identity is namespaced by agent, but runtime conversation APIs own
     // the raw session resource ID.
     selectChildSession(agentId, childSessionId, subagent.rootSessionId);
+    setActiveTabId('chat');
+  };
+  const openBackgroundMinion = (child: BackgroundMinion) => {
+    const agentId = selected.id;
+    const childSessionId = child.sessionId;
+    if (!agentId || !childSessionId || childSessionId === sessionId) return;
+    const stream = childStreamId(agentId, childSessionId);
+    // Scoped chat polling can discover the child before the bulk rail poll.
+    // Seed the same stream identity; the rail's next authoritative load hydrates it.
+    if (!selected.subagents.some((item) => item.id === stream)) {
+      setAgents((all) =>
+        all.map((agent) =>
+          agent.id !== agentId || agent.subagents.some((item) => item.id === stream)
+            ? agent
+            : {
+                ...agent,
+                subagents: [
+                  ...agent.subagents,
+                  {
+                    id: stream,
+                    stream,
+                    resourceId: childSessionId,
+                    agentId,
+                    subagentId: child.id,
+                    name: child.label,
+                    avatar: '↳',
+                    harness: child.harness,
+                    activity: child.status,
+                    context: null,
+                  },
+                ],
+              },
+        ),
+      );
+    }
+    selectChildStream(agentId, childSessionId);
+    selectChildSession(agentId, childSessionId, sessionId);
     setActiveTabId('chat');
   };
   const [pendingModelOwners, setPendingModelOwners] = useState<Set<string>>(new Set());
@@ -388,17 +425,14 @@ function AppContent() {
       setIsResettingSession(false);
     }
   };
-  const setParentActivity = (agentId: string, status: string) => {
-    setAgents((current) =>
-      current.map((agent) =>
-        agent.id === agentId
-          ? { ...agent, activity: formatAgentActivity(status.toLowerCase()) }
-          : agent,
-      ),
-    );
+  const reconcileParentActivity = (_agentId: string, status: string) => {
+    // A finished foreground run can leave background work or a durable wait.
+    // Re-read runtime truth instead of optimistically replacing it with Idle.
+    if (status.toLowerCase() === 'idle') void refreshAgents();
   };
   const {
     activeRunForSelection,
+    activeAgentIds = [],
     activeRunId,
     sendMessage,
     cancelRun,
@@ -426,17 +460,28 @@ function AppContent() {
       refreshSessions,
       refreshConversation,
     },
-    setAgentActivity: setParentActivity,
-    onRunStopped: retireRuntimeRun,
+    setAgentActivity: reconcileParentActivity,
+    onRunStopped: (run) => {
+      retireRuntimeRun(run);
+      void refreshAgents();
+    },
     onCompactionFinished: () => {
       void refreshAgents();
     },
   });
+  // A poll started before submission must not hide local execution behind
+  // Waiting/Idle. Include runs in other sessions; this is only a rail label.
+  const railAgents = availableAgents.map((agent) =>
+    activeAgentIds.includes(agent.id) ? { ...agent, activity: 'Working' } : agent,
+  );
   const displayedRun = activeRunForSelection ?? runtimeRun;
   const cancelDisplayedRun = activeRunForSelection
     ? cancelRun
     : runtimeRun
-      ? () => cancelRuntimeRun(runtimeRun)
+      ? async () => {
+          await cancelRuntimeRun(runtimeRun);
+          void refreshAgents();
+        }
       : () => {};
   const composers = useChatComposers({
     agents: availableAgents,
@@ -823,6 +868,7 @@ function AppContent() {
                   }
                   runtimeChildActivities={runtimeChildActivities}
                   backgroundActivities={backgroundActivities}
+                  onOpenBackgroundMinion={openBackgroundMinion}
                   liveProgress={activeRunForSelection ? liveProgress : (runtimeRun?.progress ?? [])}
                   liveStage={activeRunForSelection ? liveStage : runtimeRun?.stage}
                   liveAnswer={activeRunForSelection ? liveAnswer : (runtimeRun?.answerText ?? '')}

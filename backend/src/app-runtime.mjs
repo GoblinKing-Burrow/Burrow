@@ -1,3 +1,4 @@
+import { restoreSubagentExecutionDestination } from './subagent-session.mjs';
 import { createWorkflowFollowThroughProgress } from './workflow-follow-through-progress.mjs';
 import { runCodexSessionFollowup } from './codex-session-followup.mjs';
 import { classifyRuntimeOutcome } from './runtime-outcome.mjs';
@@ -119,7 +120,16 @@ export async function runAskChat(options = {}) {
       });
     }
     return result;
-  } catch (error) { failure = error; throw error; }
+  } catch (error) {
+    failure = error;
+    // The physical execution has unwound. A runtime-lifetime owner lock does
+    // not make its old running head live, and the fallback feed write below
+    // can fail independently. Retire only this generation; never replay it or
+    // disturb a successor that has already acquired the session lane.
+    try { await completionState.retireFailedExecution?.(); }
+    catch (retirementError) { console.warn('runtime_failed_head_retirement_failed', retirementError?.code || retirementError?.name || 'Error'); }
+    throw error;
+  }
   finally {
     // Only a Core-supplied store can publish; no serialized input controls
     // source/origin or peer metadata. Never include objectives or transcript.
@@ -304,6 +314,22 @@ async function runAskChatUnserialized({
     const isolation = (await stores.conversations.getMetadata({ agentId: runtimeState.agentId, sessionId: resolvedSessionId, signal: normalizedArgs.abort_signal }))?.contextIsolation;
     if (isolation?.historySessionId) stores = { ...stores, conversations: withContextHistory(stores.conversations, { agentId: runtimeState.agentId, sessionId: resolvedSessionId, historySessionId: isolation.historySessionId }) };
   }
+  // Restore before session/path/prompt preparation and before claiming a run.
+  // Missing or changed destinations never fall through to the current default.
+  const childMetadata = await stores.conversations.getMetadata({ agentId: runtimeState.agentId, sessionId: resolvedSessionId, signal: normalizedArgs.abort_signal });
+  if (childMetadata?.sessionKind === 'subagent' && childMetadata.harness === 'burrow') {
+    try {
+      agentRuntime = restoreSubagentExecutionDestination(agentRuntime, childMetadata.executionDestination);
+      if (childMetadata.subagentStatus === 'running') throw new Error('burrow_session_reconciliation_required');
+      workspaceRoot = childMetadata.executionDestination.target.root;
+      normalizedArgs.workspace_root = workspaceRoot;
+      normalizedArgs.target = childMetadata.executionDestination.target;
+    } catch (error) {
+      const failure = { ok: false, mode: 'ask', command, decision: 'failed', runId: resolvedRunId, sessionId: resolvedSessionId,
+        answerText: `Burrow minion follow-up cannot run: ${error.message}`, blockers: [error.message] };
+      return json ? failure : compactAskChatResult(failure);
+    }
+  }
   const steeringIdentity = { agentId: runtimeState.agentId, sessionId: resolvedSessionId, runId: resolvedRunId };
   if (stores.steering) {
     await stores.steering.open(steeringIdentity);
@@ -342,10 +368,17 @@ async function runAskChatUnserialized({
     expectedResetGeneration: chatInput?.generation,
     expectedFollowThroughOrigin: followThrough,
     chatInputId: chatInput?.id,
+    foregroundChat: !chatInput && ['operator-chat', 'backdoor-api'].includes(turnSourceName),
+    signal: normalizedArgs.abort_signal,
     // An internally delivered agent message is persisted first so it enters
     // the recipient prompt. Its source run is trusted, bounded provenance—not
     // an ambiguous interrupted foreign turn.
     acceptedLatestRunIds: incomingAgentMessage?.sourceRunId ? [incomingAgentMessage.sourceRunId] : [],
+  });
+  if (completionState && continuity.current) completionState.retireFailedExecution = () => continuityAuthority.retire({
+    sessionId: resolvedSessionId, runId: resolvedRunId, generation: continuity.generation,
+    reason: normalizedArgs.abort_signal?.aborted ? 'runtime_execution_cancelled' : 'runtime_execution_failed',
+    objective: message, recovery: recoveryTurn,
   });
   if (modAgent && continuity.current) { modContinuityAuthority = continuityAuthority; modContinuity = continuity; }
   if (!continuity.current) {
