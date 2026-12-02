@@ -83,7 +83,7 @@ import { resolveModelConfig, resolveRuntimeTracePath, resolveRuntimeTraceRoot } 
 import { API_TOKEN_SCOPES } from '../src/api-token-store.mjs';
 import { loadEffectiveSkillCatalog, skillManifest } from '../src/skill-catalog.mjs';
 import { collectTraceObservability } from '../src/trace-observability.mjs';
-import { listSubagentRecords, subagentVisibilitySummary } from '../src/subagent-store.mjs';
+import { listSubagentRecords, readSubagentRecord, subagentVisibilitySummary } from '../src/subagent-store.mjs';
 import { readMinionSettings } from '../src/minion-depth.mjs';
 import { projectSubagentTree, sessionMinionAncestry } from '../src/subagent-projection.mjs';
 import { buildContinuityHandoff } from '../src/continuity-handoff-store.mjs';
@@ -111,7 +111,6 @@ import { CODEX_CLIENT_VERSION_CACHE_TTL_MS, refreshCodexClientVersionCache } fro
 import { curatorRoot, curatorRuntimeStatus, saveCuratorSelection } from '../src/curator-runtime.mjs';
 import { agentRuntimeContext, ensureAgentRoots } from '../src/agent-registry.mjs';
 
-import { consolidateDreamMemoryAsync } from '../src/dream-memory-consolidator.mjs';
 import { createDreamCycleScheduler, runDreamCycle } from '../src/dream-cycle-runner.mjs';
 import { createTiddleScheduler, listTiddleCards, tiddleHistory, tiddleStatus } from '../src/tiddle-continuity.mjs';
 import { cleanupAgentAttachments, deleteAttachmentArtifact, listSessionAttachments, resolveAttachmentArtifact } from '../src/attachment-store.mjs';
@@ -701,15 +700,6 @@ async function agentDreamMemoryPreview(agentId, body = {}) {
     memoryPreviewService ||= createDreamMemoryPreviewService({ stores: postgresApplication.stores,
       traceRoot: agentId => resolveRuntimeTraceRoot(projectRoot, { agent_id: agentId }) });
     return await memoryPreviewService(agentId, body);
-  } catch (error) {
-    const message = String(error?.message || error);
-    return { ok: false, status: message === 'agent_not_found' ? 404 : 400, error: message };
-  }
-}
-
-async function agentDreamMemoryConsolidate(agentId, body = {}) {
-  try {
-    return await consolidateDreamMemoryAsync({ agentId, workingMemoryStore: postgresApplication.stores.workingMemory, profileStore: postgresApplication.stores.profiles, limit: body.limit, generatedAt: body.generatedAt });
   } catch (error) {
     const message = String(error?.message || error);
     return { ok: false, status: message === 'agent_not_found' ? 404 : 400, error: message };
@@ -1491,6 +1481,7 @@ function visibleChildWorkRecord(item, now = Date.now()) {
 
 async function agentOverview(body = {}) {
   normalizeOverviewBody(body);
+  const includeSubagents = body.includeSubagents !== false;
   const identities = (await chatIdentities()).agents || [];
   const identitiesByAgentId = new Map(identities.map((identity) => [identity.id, identity]));
   const agents = await agentsStore().list({ includeDisabled: true });
@@ -1502,11 +1493,11 @@ async function agentOverview(body = {}) {
     try {
       if (!agent.enabled) {
         const activity = await postgresApplication.stores.conversations.agentActivity({ agentId: agent.id });
-        return { ...base, status: { activity, agents: [] }, contexts: {} };
+        return { ...base, status: { activity, agents: [], ...(!includeSubagents ? { subagentsIncluded: false } : {}) }, contexts: {} };
       }
       const agentRuntime = await resolveAgentRuntime(agent.id);
       const [status, runtime] = await Promise.all([
-        agentStatusForSession(sessionId, agentRuntime, { minionScope: body.minionScope }),
+        agentStatusForSession(sessionId, agentRuntime, { minionScope: body.minionScope, includeSubagents }),
         runtimeConfig(agent.id),
       ]);
       const matchingRuns = [...activeChatRuns.values()].filter((run) => run.agentId === agent.id && run.sessionId === sessionId);
@@ -1534,33 +1525,42 @@ async function agentOverview(body = {}) {
         },
       };
     } catch (error) {
-      return { ...base, status: { agents: [] }, contexts: {}, error: String(error?.message || error) };
+      return { ...base, status: { agents: [], ...(!includeSubagents ? { subagentsIncluded: false } : {}) }, contexts: {}, error: String(error?.message || error) };
     }
   }));
   return { ok: true, agents: overview };
 }
 
-async function agentStatusForSession(sessionId = 'default', agentRuntime = null, { minionScope = 'session' } = {}) {
+async function agentStatusForSession(sessionId = 'default', agentRuntime = null, { minionScope = 'session', includeSubagents = true } = {}) {
   agentRuntime ||= await resolveAgentRuntime();
   const [records, metadata, settings, activity] = await Promise.all([
-    listSubagentSummaries(agentRuntime),
+    includeSubagents ? listSubagentSummaries(agentRuntime) : [],
     postgresApplication.stores.conversations.getMetadata({ agentId: agentRuntime.agentId, sessionId }),
     readMinionSettings(metadataStore(), agentRuntime.agentId),
     postgresApplication.stores.conversations.agentActivity({ agentId: agentRuntime.agentId }),
   ]);
   const requested = sessionMinionAncestry({ sessionId, metadata, maxDepth: settings.maxDepth });
+  // A selected Minion is still the anchor, not history to discover. Read only
+  // its deterministic record to preserve durable status/label/run identity.
+  if (!includeSubagents && requested.subagentId) {
+    const anchor = await readSubagentRecord({ dataRoot: agentRuntime.agentDataRoot, id: requested.subagentId });
+    if (anchor?.trace?.childSessionId === sessionId && [anchor.agentId, anchor.owner?.agentId].every(id => !id || id === agentRuntime.agentId)) {
+      records.push({ ...subagentVisibilitySummary(anchor), ...(anchor.minionDepth || {}) });
+    }
+  }
   const agentRuns = [...activeChatRuns.values()].filter(run => run.agentId === agentRuntime.agentId);
   const activeForSession = id => {
     const matches = agentRuns.filter(run => run.sessionId === id);
     return matches.find(run => !run.controller.signal.aborted) || matches.at(-1) || null;
   };
   const liveSessions = new Set(agentRuns.map(run => run.sessionId));
-  const activeSessions = await Promise.all(agentRuns.map(async run => ({
+  const activeSessions = includeSubagents ? await Promise.all(agentRuns.map(async run => ({
     ...activeChatRunSummary(run),
     metadata: run.sessionId === sessionId ? metadata : await postgresApplication.stores.conversations.getMetadata({ agentId: agentRuntime.agentId, sessionId: run.sessionId }),
-  })));
+  }))) : [];
   // Only bulk rail hydration opts into agent-wide discovery. Chat recovery and
-  // cancellation stay scoped to the requested conversation's subtree.
+  // cancellation stay scoped to the requested conversation's subtree. Startup
+  // can skip discovery entirely, including metadata-only live descendants.
   const tree = projectSubagentTree(records, { agentId: agentRuntime.agentId, sessionId: minionScope === 'agent' ? null : sessionId, rootSessionId: minionScope === 'agent' ? null : requested.depth > 0 ? requested.rootSessionId : null, activeSessions, visible: item => visibleChildWorkRecord(item) || liveSessions.has(item.sessionId) });
   const statusFor = (item) => item.status === 'running'
     ? (item.phase === 'streaming' ? 'STREAMING' : item.phase === 'verifying' ? 'VERIFYING' : 'THINKING')
@@ -1583,7 +1583,7 @@ async function agentStatusForSession(sessionId = 'default', agentRuntime = null,
   };
   return {
     sessionId,
-    minionScope,
+    ...(includeSubagents ? { minionScope } : { subagentsIncluded: false }),
     activity,
     agents: [
       child ? { ...rowFor(child), ...ancestry } : {
@@ -1654,7 +1654,7 @@ const workbenchRoute = createWorkbenchRoutes({ readJsonBody, sendJson, selectedA
 const forgeStoreFactory = () => postgresApplication.stores.forge;
 configureForgeStoreFactory(forgeStoreFactory);
 const forgeRoute = createForgeRoutes({ store: forgeStoreFactory, readJsonBody, sendJson, sendStaticFile });
-const dreamRoute = createDreamRoutes({ readJsonBody, sendJson, agentDreamSettings, agentDreamDiary, agentDreamMemoryConsolidate, agentDreamMemoryPreview, agentDreamCycle });
+const dreamRoute = createDreamRoutes({ readJsonBody, sendJson, agentDreamSettings, agentDreamDiary, agentDreamMemoryPreview, agentDreamCycle });
 const skillGitSync = new SkillGitSync({ pool: postgresApplication.pool, skills: postgresApplication.stores.skills, sources: postgresApplication.stores.skillSources, packageRoot: path.join(runtimeRoot,'skill-packages'), logger: serverLogger });
 const skillSourceRoute = createSkillSourceRoutes({ sources: postgresApplication.stores.skillSources, skills: postgresApplication.stores.skills, sync: skillGitSync, pool: postgresApplication.pool, readJsonBody, sendJson });
 const skillStoreCall = async (operation) => operation(postgresApplication.stores.skills);

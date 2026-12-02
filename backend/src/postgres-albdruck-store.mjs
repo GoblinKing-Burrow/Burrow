@@ -1,4 +1,5 @@
 import { normalizePostgresPool } from './postgres-foundation.mjs';
+import { preferenceSupportOccurrences } from './preference-curation.mjs';
 import { isChatMessage } from './session-entry.mjs';
 import { resolveAlbdruckConfig } from './config.mjs';
 import { assertConversationDeletionAllowed } from './postgres-session-store.mjs';
@@ -152,17 +153,6 @@ export class PostgresAlbdruckStore {
         WHERE table_name = ANY($3::text[])
           AND row_identity->>'agent_id'=$1 AND row_identity->>'session_id'=$2`,
         [agentId, sessionId, ['conversation_sessions', 'conversation_entries', 'conversation_archives', 'conversation_archive_entries', 'conversation_original_rows']])).rowCount;
-      // Generated DreamMemory bullets carry citations; remove solely dependent
-      // bullets, retain independently cited or citation-free human text.
-      const profiles = await client.query("SELECT markdown FROM agent_profile_documents WHERE agent_id=$1 AND kind='DREAM_MEMORY' FOR UPDATE",[agentId]);
-      if (profiles.rows[0]) {
-        const original=profiles.rows[0].markdown;
-        const cleaned=original.split('\n').filter(line=>{
-          const refs=line.match(/session:[^\s,]+/g) || [];
-          return !refs.length || !refs.some(ref=>ref.startsWith(prefix)) || refs.some(ref=>!ref.startsWith(prefix));
-        }).join('\n');
-        if(cleaned!==original) await client.query("UPDATE agent_profile_documents SET markdown=$2,updated_at=now() WHERE agent_id=$1 AND kind='DREAM_MEMORY'",[agentId,cleaned]);
-      }
       // Preference provenance is derived evidence; the operator's PREFERENCES
       // document is intentionally not rewritten. Match the metadata store and
       // atomic preference writer's advisory-lock protocol, including first writes.
@@ -206,7 +196,7 @@ export class PostgresAlbdruckStore {
       // removed signal (or a single-ID sourced audit) is still identifiable.
       // Never infer which member of a mixed multi-signal audit was erased.
       for (const entry of entries) {
-        if (references(entry?.sourceRefs) && Array.isArray(entry?.sourceSignalIds) && entry.sourceSignalIds.length === 1) addId(entry.sourceSignalIds[0]);
+        if (!Array.isArray(entry?.supportSignalIds) && references(entry?.sourceRefs) && Array.isArray(entry?.sourceSignalIds) && entry.sourceSignalIds.length === 1) addId(entry.sourceSignalIds[0]);
       }
       let previousSize;
       do {
@@ -242,7 +232,21 @@ export class PostgresAlbdruckStore {
       const writePreferenceMeta = (key, value) => client.query(`INSERT INTO settings_meta(key,value_json,updated_at) VALUES($1,$2,$3)
         ON CONFLICT(key) DO UPDATE SET value_json=EXCLUDED.value_json,updated_at=EXCLUDED.updated_at`, [key, JSON.stringify(value), stamp]);
       if (audit && keptEntries.length !== entries.length) await writePreferenceMeta(auditKey, { ...audit, entries: keptEntries });
-      if (state && keptReviewed.length !== reviewed.length) await writePreferenceMeta(stateKey, { ...state, reviewedSignalIds: keptReviewed });
+      if (state) {
+        const nextState = { ...state, reviewedSignalIds: keptReviewed,
+          ...(Array.isArray(state.heldSignalIds) ? { heldSignalIds: state.heldSignalIds.filter(id => !removedIds.has(id)) } : {}),
+          ...(Array.isArray(state.legacySupportSignalIds) ? { legacySupportSignalIds: state.legacySupportSignalIds.filter(id => !removedIds.has(id)) } : {}),
+          ...(Array.isArray(state.guidance) ? { guidance: state.guidance.map(function clean(item) {
+            const components = item.components?.map(clean);
+            if (!(item.signalIds || []).some(id => removedIds.has(id)) && !components) return item;
+            const signalIds = (item.signalIds || []).filter(id => !removedIds.has(id));
+            const dates = components ? components.map(part => part.lastReinforcedAt) : preferenceSupportOccurrences(keptSignals.filter(signal => signalIds.includes(signal.id))).map(entry => entry.at);
+            const lastReinforcedAt = dates.length && dates.every(Boolean) ? dates.sort()[components ? 0 : dates.length - 1] : null;
+            return { ...item, signalIds, lastReinforcedAt, ...(components ? { components } : {}) };
+          }) } : {}),
+        };
+        if (JSON.stringify(state) !== JSON.stringify(nextState)) await writePreferenceMeta(stateKey, nextState);
+      }
       if (!existingSignals || JSON.stringify(existingSignals) !== JSON.stringify(nextSignals)) await writePreferenceMeta(signalKey, nextSignals);
       const conversation = (await client.query('DELETE FROM conversation_sessions WHERE agent_id=$1 AND session_id=$2', [agentId, sessionId])).rowCount;
       return { agentId, sessionId, deleted: conversation === 1, removed: { evidence, knowledge, revisions, ...derived } };
