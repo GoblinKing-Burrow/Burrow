@@ -1,4 +1,8 @@
 #!/usr/bin/env node
+import { isMcpAppSandboxNamespace, mcpAppDocumentFailure } from '../src/mcp-app-sandbox.mjs';
+import { createMcpAppListener } from '../src/mcp-app-listener.mjs';
+import { createMcpAppService } from '../src/mcp-app-service.mjs';
+import { createMcpAppRoutes, isMcpAppPath, MCP_APPS_SETTINGS_PATH } from './ui/mcp-app-routes.mjs';
 import { resolveForgeConfig } from '../src/forge-config.mjs';
 import { boundaryDiagnostic } from '../src/diagnostic-boundary.mjs';
 import { classifyModelFailure, withProviderErrorScope } from '../src/model-failure.mjs';
@@ -112,6 +116,7 @@ import { curatorRoot, curatorRuntimeStatus, saveCuratorSelection } from '../src/
 import { agentRuntimeContext, ensureAgentRoots } from '../src/agent-registry.mjs';
 
 import { createDreamCycleScheduler, runDreamCycle } from '../src/dream-cycle-runner.mjs';
+import { createModContinuityService } from '../src/mod-continuity.mjs';
 import { createTiddleScheduler, listTiddleCards, tiddleHistory, tiddleStatus } from '../src/tiddle-continuity.mjs';
 import { cleanupAgentAttachments, deleteAttachmentArtifact, listSessionAttachments, resolveAttachmentArtifact } from '../src/attachment-store.mjs';
 import { resolveGeneratedArtifact } from '../src/generated-artifact-store.mjs';
@@ -224,6 +229,7 @@ const TRACE_STATUS_CACHE_MS = 30_000;
 const OPENAI_OAUTH_USAGE_URL = process.env.BURROW_OPENAI_OAUTH_USAGE_URL || 'https://chatgpt.com/backend-api/wham/usage';
 const requestLifecycle = createBackgroundLifecycle({ name: 'runtime_request', logger: serverLogger });
 const runtimePostgresConfig = postgresConfig();
+const settingsEncryptionKey = settingsKeyFromEnvironment();
 // Acquire before composition starts any producers, and before orphan repair.
 // Keep the dedicated session through shutdown and store teardown until exit.
 let runtimeOwnership;
@@ -232,13 +238,14 @@ catch (error) { await serverLogger.event('startup_ownership_failed', { reason: S
 const postgresApplication = await createPostgresApplication({
   poolConfig: runtimePostgresConfig,
   logger: serverLogger,
-  encryptionKey: settingsKeyFromEnvironment(),
+  encryptionKey: settingsEncryptionKey,
   runtimeRoot,
   resolveAgent: async (agentId) => resolveAgentRuntime(agentId),
   resolveOperator: async () => ({ operatorId: 'operator', agentWorkspaceRoot: runtimeRoot }),
   connections: async (filter) => postgresApplication.stores.models.list(filter),
   resolveConfig: (connectionId, modelId) => resolveForgeConfig({ stores: postgresApplication.stores, connectionId, modelId }),
 });
+const modContinuity = createModContinuityService({ stores: postgresApplication.stores, runtimeRoot, logger: serverLogger });
 const { anthropicOauthUsage, anthropicResetInventory, activateAnthropicFullReset, openaiOauthUsage, openaiResetCredits, consumeOpenaiResetCredit, pollExpiringResets } = createProviderUsageService({ modelLookup: modelsStore, authSecretToken, fetchImpl: globalThis.fetch, clock: Date.now,
   anthropicCoordinationStore: createPostgresAnthropicCoordinationStore(modelsStore().pool),
   resetStore: createPostgresOpenAiResetStore(modelsStore().pool), openaiUsageUrl: OPENAI_OAUTH_USAGE_URL });
@@ -275,6 +282,12 @@ const {
   mcpConnections, saveMcpConnection, removeMcpConnection, discoverMcpConnection,
   diagnoseMcpConnection, agentMcpTools, saveAgentMcpTools,
 } = createMcpConnectionService({ mcpStore, resolveAgentRuntime, logger: serverLogger });
+const mcpAppService = createMcpAppService({ stores: postgresApplication.stores, resolveAgentRuntime });
+let mcpAppListener;
+const mcpAppRoute = createMcpAppRoutes({ service: mcpAppService, listener: {
+  snapshot: (...args) => mcpAppListener.snapshot(...args), update: (...args) => mcpAppListener.update(...args),
+  binding: parentOrigin => mcpAppListener.binding(parentOrigin),
+}, readJsonBody, sendJson });
 const chatSession = createChatSessionService({
   runtime: { projectRoot, postgresApplication, requestLifecycle, resolveAgentRuntime,
     resolveModelConnectionChatBody, runChatTurnFromBody, serializeSessionExecution,
@@ -392,6 +405,7 @@ function dreamScheduler() {
 function rollingContinuityScheduler() {
   if (!tiddleScheduler) tiddleScheduler = createTiddleScheduler({
     stores: postgresApplication.stores,
+    modContinuity,
 
     runtimeRoot: process.env.BURROW_RUNTIME_ROOT || '/mnt/local/burrow',
   });
@@ -406,7 +420,7 @@ function retentionPolicyScheduler() {
       const policy = await stores.albdruck.readRetention();
       await stores.workingMemory.pruneExpiredWorkingMemory();
       const globalRuntime = await runtimeConfig();
-      await runRetentionCleanup({ dataRoot: globalRuntime.runtimeState.agentDataRoot, traceRoot: path.join(globalRuntime.runtimeState.cacheRoot, 'traces'), retention: { traceMaxAgeDays: policy.operationalDays }, confirm: true });
+      await runRetentionCleanup({ mcpAppStore: stores.mcpApps, dataRoot: globalRuntime.runtimeState.agentDataRoot, traceRoot: path.join(globalRuntime.runtimeState.cacheRoot, 'traces'), retention: { traceMaxAgeDays: policy.operationalDays }, confirm: true });
       for (const agent of await stores.agents.list({ includeDisabled: true })) {
         const runtime = await resolveAgentContext(agent.id);
         if (!runtime) continue;
@@ -1326,7 +1340,7 @@ async function retentionCleanup(body = {}) {
   const policy = body.policy ? normalizeRetentionPolicy(body.policy, savedPolicy) : savedPolicy;
   if (body.confirm === true && !policy.enabled && body.requireEnabled !== false) return { ok: false, status: 409, error: 'retention_policy_disabled', policy };
   try {
-    const result = await runRetentionCleanup({ taskStore: postgresApplication.stores.tasks, conversationStore: postgresApplication.stores.conversations, agentId: runtime.runtimeState.agentId, dataRoot: runtime.runtimeState.agentDataRoot, traceRoot: path.join(runtime.runtimeState.cacheRoot, 'traces'), retention: policy, confirm: body.confirm === true });
+    const result = await runRetentionCleanup({ mcpAppStore: postgresApplication.stores.mcpApps, taskStore: postgresApplication.stores.tasks, conversationStore: postgresApplication.stores.conversations, agentId: runtime.runtimeState.agentId, dataRoot: runtime.runtimeState.agentDataRoot, traceRoot: path.join(runtime.runtimeState.cacheRoot, 'traces'), retention: policy, confirm: body.confirm === true });
     const attachments = body.confirm === true && body.includeAttachments === true ? await cleanupAgentAttachments({ agentStore: postgresApplication.stores.agents, retentionDays: (await postgresApplication.stores.albdruck.readRetention()).attachmentDays, resolveAgentWorkspaceRoot: async (agentId) => (await resolveAgentContext(agentId))?.agentWorkspaceRoot || null }) : null;
     const state = body.confirm === true ? await writeRetentionPolicyState(retentionPolicySuccessState({ policy, result, previous: await readRetentionPolicyState({ store: postgresApplication.stores.retentionSettings }) }), { store: postgresApplication.stores.retentionSettings }) : await readRetentionPolicyState({ store: postgresApplication.stores.retentionSettings });
     return { ok: true, policy, state, ...result, attachments };
@@ -1492,8 +1506,8 @@ async function agentOverview(body = {}) {
     const base = { agent, identity: identitiesByAgentId.get(agent.id) || null, sessionId, selection: await modelsStore().modelSelection(agent.id) };
     try {
       if (!agent.enabled) {
-        const activity = await postgresApplication.stores.conversations.agentActivity({ agentId: agent.id });
-        return { ...base, status: { activity, agents: [], ...(!includeSubagents ? { subagentsIncluded: false } : {}) }, contexts: {} };
+        const snapshot = await postgresApplication.stores.conversations.agentActivitySnapshot({ agentId: agent.id });
+        return { ...base, status: { activity: snapshot.activity, ...(snapshot.activity === 'working' ? { workingSessionIds: snapshot.workingSessionIds } : {}), agents: [], ...(!includeSubagents ? { subagentsIncluded: false } : {}) }, contexts: {} };
       }
       const agentRuntime = await resolveAgentRuntime(agent.id);
       const [status, runtime] = await Promise.all([
@@ -1533,11 +1547,11 @@ async function agentOverview(body = {}) {
 
 async function agentStatusForSession(sessionId = 'default', agentRuntime = null, { minionScope = 'session', includeSubagents = true } = {}) {
   agentRuntime ||= await resolveAgentRuntime();
-  const [records, metadata, settings, activity] = await Promise.all([
+  const [records, metadata, settings, activitySnapshot] = await Promise.all([
     includeSubagents ? listSubagentSummaries(agentRuntime) : [],
     postgresApplication.stores.conversations.getMetadata({ agentId: agentRuntime.agentId, sessionId }),
     readMinionSettings(metadataStore(), agentRuntime.agentId),
-    postgresApplication.stores.conversations.agentActivity({ agentId: agentRuntime.agentId }),
+    postgresApplication.stores.conversations.agentActivitySnapshot({ agentId: agentRuntime.agentId }),
   ]);
   const requested = sessionMinionAncestry({ sessionId, metadata, maxDepth: settings.maxDepth });
   // A selected Minion is still the anchor, not history to discover. Read only
@@ -1584,7 +1598,8 @@ async function agentStatusForSession(sessionId = 'default', agentRuntime = null,
   return {
     sessionId,
     ...(includeSubagents ? { minionScope } : { subagentsIncluded: false }),
-    activity,
+    activity: activitySnapshot.activity,
+    ...(activitySnapshot.activity === 'working' ? { workingSessionIds: activitySnapshot.workingSessionIds } : {}),
     agents: [
       child ? { ...rowFor(child), ...ancestry } : {
         ...ancestry,
@@ -1781,7 +1796,7 @@ const coreApi = createCoreApiDispatcher({
     sessionId: actor?.caller.sessionId, runId: actor?.caller.runId,
   }, { component: 'api' }),
 });
-const modLoadOptions = { coreApi, logger: serverLogger, modAuthority, modManagement: modManagementCapability, onExecutionProviderActivated: async modId => { if (modId === 'node-goblin') await applyOtelConfigurationToNodeGoblins(); }, stores: postgresApplication.stores, modStoreFactory: postgresApplication.modStoreFactory, enabledModIds: postgresApplication.enabledModIds, modCatalogWriter: postgresApplication.modCatalogWriter, runtimeRoot: modsRuntimeRoot, executionProviders, resolveAgentRuntime, scheduledJobScheduler: scheduler(), externalTurnDispatcher, generationDispatcher, minionDispatcher, runtimeDiagnostics, activeAgentRuns: activeChatRuns, pendingHttpRuns: () => completionDispatch?.pendingHttpRuns() || [], resolveAgentWorkspaceRoot: async (id) => {
+const modLoadOptions = { coreApi, modContinuity, logger: serverLogger, modAuthority, modManagement: modManagementCapability, onExecutionProviderActivated: async modId => { if (modId === 'node-goblin') await applyOtelConfigurationToNodeGoblins(); }, stores: postgresApplication.stores, modStoreFactory: postgresApplication.modStoreFactory, enabledModIds: postgresApplication.enabledModIds, modCatalogWriter: postgresApplication.modCatalogWriter, runtimeRoot: modsRuntimeRoot, executionProviders, resolveAgentRuntime, scheduledJobScheduler: scheduler(), externalTurnDispatcher, generationDispatcher, minionDispatcher, runtimeDiagnostics, activeAgentRuns: activeChatRuns, pendingHttpRuns: () => completionDispatch?.pendingHttpRuns() || [], resolveAgentWorkspaceRoot: async (id) => {
   const agent = await agentsStore().get(id);
   if (!agent) throw new Error('agent_not_found');
   return agentRuntimeContext({ runtimeState: (await runtimeConfig()).runtimeState, agent }).agentWorkspaceRoot;
@@ -1850,9 +1865,10 @@ const server = createServer((req, res) => {
 });
 async function handleRequest(req, res) {
   let diagnosticsAuthorized = false;
-  if (shuttingDown) return sendJson(res, 503, { ok: false, error: 'runtime_shutting_down' });
   try {
+    if (isMcpAppSandboxNamespace(req)) return mcpAppDocumentFailure(req, res);
     const internal = coreApiCaller(req);
+    if (shuttingDown) return sendJson(res, 503, { ok: false, error: 'runtime_shutting_down' });
     // Only Core-created request objects can take this path. No header/token/
     // cookie or mod-owned HTTP route can mint this trusted caller identity.
     const authority = internal ? { protocol: 'http:', authority: 'core-api.invalid' }
@@ -1862,6 +1878,11 @@ async function handleRequest(req, res) {
     // Absolute-form request targets cannot override the checked authority.
     if (authorityConfig.enabled && url.host !== authority.authority) return sendJson(res, 403, { ok: false, error: 'host_authority_not_allowed' });
     const origin = `${url.protocol}//${url.host}`;
+    if (isMcpAppPath(url.pathname) || url.pathname === MCP_APPS_SETTINGS_PATH) {
+      res.setHeader('cache-control', 'private, no-store');
+      res.setHeader('x-content-type-options', 'nosniff');
+      if (!internal && authorityConfig.enabled && !authorityConfig.allowedHosts.includes(authority.authority)) return sendJson(res, 403, { ok: false, error: 'host_authority_not_allowed' });
+    }
     if (!internal && await applyApiCors(req, res, url)) return;
     if (internal && req.method === 'OPTIONS') { res.writeHead(204); return res.end(); }
     if (url.pathname.startsWith('/api/reporting/') && await reportingRoute({ req, res, url, internal })) return;
@@ -1871,6 +1892,7 @@ async function handleRequest(req, res) {
     if (await completionEventRoute({ req, res, url, webhookOnly: true })) return;
     if (!internal && !(await authorizeRequest(req, res, url))) return;
     diagnosticsAuthorized = true;
+    if (await mcpAppRoute({ req, res, url, authority, internal })) return;
     // Reset inventory/activation are Boss UI actions, never Core-agent or scoped-token actions.
     if (url.pathname.startsWith('/api/models/anthropic/reset-') && (internal || req.burrowApiToken)) return sendJson(res, 403, {ok:false,error:'boss_authorization_required'});
     if (await completionEventRoute({ req, res, url })) return;
@@ -2057,10 +2079,10 @@ const closeRuntimeResources = createCoordinatedShutdown({
   stopAdmission: () => {
     shuttingDown = true;
     installReportingAbort.abort();
-    httpClosePromise = new Promise(resolve => server.close(() => resolve()));
+    httpClosePromise = Promise.all([new Promise(resolve => server.close(() => resolve())), mcpAppListener?.close()]);
     server.closeIdleConnections?.();
   },
-  producers: () => [openaiResetScheduler, archiveReadProducer, skillSyncProducer, forgeProducer, managedSkillSynchronizer, modDistributionProducer, completionEventRunner, followThroughRunner, workflowFollowThroughRunner, chatInputRunner, externalTurnDispatcher, generationDispatcher, minionDispatcher, requestLifecycle, startupLifecycle, scheduledJobScheduler, dreamCycleScheduler, tiddleScheduler, retentionScheduler, installStagingCleanupScheduler, recoveryContinuationScheduler, versionRefreshProducer],
+  producers: () => [openaiResetScheduler, archiveReadProducer, skillSyncProducer, forgeProducer, managedSkillSynchronizer, modDistributionProducer, completionEventRunner, followThroughRunner, workflowFollowThroughRunner, chatInputRunner, externalTurnDispatcher, generationDispatcher, minionDispatcher, requestLifecycle, startupLifecycle, scheduledJobScheduler, dreamCycleScheduler, tiddleScheduler, modContinuity, retentionScheduler, installStagingCleanupScheduler, recoveryContinuationScheduler, versionRefreshProducer],
   beforeDrain: async () => {
     try {
       await recordActiveRunInterruptions({ stores: postgresApplication.stores, activeRuns: activeChatRuns, resolveAgentRuntime, reason: shutdownReason });
@@ -2115,6 +2137,9 @@ const bundledSkillRuntime = await runtimeConfig();
 await ensureDefaultGlobalWorkspace({ installDir: projectRoot, workspaceRoot: bundledSkillRuntime.runtimeState.workspaceRoot, skillStore: postgresApplication.stores.skills });
 
 server.listen(port, host, () => {
+  mcpAppListener = createMcpAppListener({ service: mcpAppService, metadata: postgresApplication.stores.metadata, host,
+    corePort: server.address().port, authorityConfig });
+  void mcpAppListener.start();
   void reportInstallation({ runtimeRoot, version: releaseVersion, provenance: healthReleaseProvenance, signal: installReportingAbort.signal })
     .catch(() => {}); // Registration never blocks readiness or shutdown.
   void startupLifecycle.track(async () => {

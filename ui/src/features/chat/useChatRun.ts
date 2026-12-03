@@ -1,3 +1,4 @@
+import { mcpAppDescriptor } from './mcpApps';
 import { chatProvider, isNativeThinkingProvider } from '../../app/modelSelectionOptions';
 import { contextReportFromResult } from './contextReport';
 import { chatToolIdentity } from './chatToolIdentity';
@@ -28,6 +29,7 @@ type ActiveRun = {
   projection?: LiveStageProjection;
 };
 type StreamToolEvent = {
+  mcpApp?: unknown;
   tool?: unknown;
   rawTool?: unknown;
   activityId?: unknown;
@@ -407,7 +409,10 @@ export function useChatRun({
               : detailSource == null
                 ? undefined
                 : JSON.stringify(detailSource, null, 2);
+          const app =
+            envelope.type === 'tool.completed' ? mcpAppDescriptor(data.mcpApp) : undefined;
           const item: ToolActivityItem = {
+            ...(app ? { mcpApp: app } : {}),
             id: activityId,
             label,
             status,
@@ -641,6 +646,10 @@ export function useChatRun({
     liveStage: activeRunForSelection?.stage,
     activeRunForSelection,
     activeAgentIds: [...new Set(Object.values(activeRuns).map((run) => run.agentId))],
+    activeRunSessions: Object.values(activeRuns).map(({ agentId, sessionId }) => ({
+      agentId,
+      sessionId,
+    })),
     activeRunId: activeRunForSelection?.runId ?? '',
     sendMessage,
     cancelRun,
