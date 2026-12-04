@@ -110,25 +110,21 @@ function renderProfileFileBlock(file = {}) {
   return [`## ${recordHeading(file.name)}`, '', String(file.content || '').trim()].join('\n');
 }
 
-function renderProfileFilesBudgeted(profileFiles = null, { totalBudget = 8_000, perFileBudget = 4_000 } = {}) {
+// Configured identity/operational records are atomic prompt inputs. The
+// context builder accounts for their complete rendered size alongside tools,
+// conversation and output in the effective provider token budget. Never apply
+// a second, document-order-dependent character budget here.
+function renderProfileFiles(profileFiles = null) {
   const files = profileFiles?.files || [];
-  if (!files.length) return { text: '', included: [], omitted: [], usedChars: 0 };
+  if (!files.length) return { text: '', included: [], omitted: [] };
   const blocks = ['Burrow profile records shape voice, preferences, product framing, and environment facts. Runtime safety/evidence gates still override when they conflict.'];
-  const included = [];
-  const omitted = [];
-  let used = blocks[0].length;
-  for (const file of files) {
+  const included = files.map(file => {
     const rendered = renderProfileFileBlock(file);
-    const remaining = Math.max(0, totalBudget - used);
-    const budget = Math.max(0, Math.min(perFileBudget, remaining));
-    const body = budget > 0 ? clampText(rendered, budget) : '';
-    const record = { name: file.name, path: file.path || null, originalChars: rendered.length, includedChars: body.length, omittedChars: Math.max(0, rendered.length - body.length), included: Boolean(body) };
-    if (!body) { omitted.push(record); continue; }
-    included.push(record);
-    blocks.push(body);
-    used += body.length;
-  }
-  return { text: blocks.join('\n\n----\n\n'), included, omitted, usedChars: used };
+    blocks.push(rendered);
+    return { name: file.name, path: file.path || null, originalChars: rendered.length,
+      includedChars: rendered.length, omittedChars: 0, included: true };
+  });
+  return { text: blocks.join('\n\n----\n\n'), included, omitted: [] };
 }
 
 // Mod records are supplied by the owning mod, not files in the Burrow
@@ -142,9 +138,7 @@ export function normalizeModAgentContext(value = null) {
     || typeof value.ownerModId !== 'string' || value.ownerModId.length > 120
     || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(value.ownerModId)
     || !Array.isArray(value.profileFiles) || !Array.isArray(value.context)) invalid();
-  let size = 0;
   const records = (entries) => {
-    if (entries.length > 64) invalid();
     const names = new Set();
     return entries.map(entry => {
       if (!entry || typeof entry !== 'object' || Array.isArray(entry)
@@ -154,8 +148,6 @@ export function normalizeModAgentContext(value = null) {
         || /[\x00-\x1f\x7f/\\]/.test(entry.name)
         || typeof entry.content !== 'string' || names.has(entry.name)) invalid();
       names.add(entry.name);
-      size += Buffer.byteLength(entry.name) + Buffer.byteLength(entry.content);
-      if (size > 1_000_000) invalid();
       return { name: entry.name, content: entry.content };
     });
   };
@@ -166,7 +158,7 @@ export function normalizeModAgentContext(value = null) {
 // Normalize again at assembly so callers cannot smuggle profile or tool fields.
 export function normalizeSharedModContext(value = null) {
   if (value == null) return [];
-  if (!Array.isArray(value) || value.length > 64) throw new Error('mod_shared_context_invalid');
+  if (!Array.isArray(value)) throw new Error('mod_shared_context_invalid');
   const owners = new Set();
   try {
     return value.map(entry => {
@@ -287,7 +279,7 @@ function renderAttachmentManifest(attachments = [], { artifactRoot = null } = {}
   return lines.join('\n');
 }
 
-function renderAttachmentSections(attachments = [], { totalBudget = 32_000, perFileBudget = 12_000 } = {}) {
+function renderAttachmentSections(attachments = [], { totalBudget = Infinity, perFileBudget = Infinity } = {}) {
   const files = Array.isArray(attachments) ? attachments : [];
   const sections = [];
   const provenance = [];
@@ -604,19 +596,17 @@ export async function assemblePrompt({
   const logger = traceLogger || (persistBuildTrace ? createTraceLogger({ rootDir: await resolveRuntimeTraceRoot(rootDir), runId }) : null);
   // Skill instructions are loaded only by an explicit agent choice. The compact
   // capability catalog is always visible; no router silently judges relevance.
-  const skillLimit = limits.skillChars ?? 64_000;
-  const profileLimit = limits.profileChars ?? modelProfile?.maxChars ?? 4_000;
-  // An agent's profile directory is its deliberately editable prompt space.
-  // Keep enough room for real operating context while retaining explicit
-  // provenance and deterministic truncation if someone overfills it.
-  const profileFilesLimit = limits.profileFilesChars ?? 50_000;
-  const profileFilePerFileLimit = limits.profileFileChars ?? 50_000;
-  const kernelLimit = limits.kernelChars ?? 4_000;
+  // Selected instructions and current attachments are atomic by default. The
+  // assembled provider request guard owns capacity; explicit excerpt policies
+  // remain caller-owned overrides, rather than guessed model facts.
+  const skillLimit = limits.skillChars ?? Infinity;
+  const profileLimit = limits.profileChars ?? modelProfile?.maxChars ?? Infinity;
+  const kernelLimit = limits.kernelChars ?? Infinity;
   // The current user message is atomic input, not optional context. Context
   // preparation may compact older conversation or reject an over-budget
   // request, but prompt assembly must never silently amputate this turn.
-  const attachmentBudget = limits.attachmentChars ?? 32_000;
-  const attachmentPerFileBudget = limits.attachmentPerFileChars ?? 12_000;
+  const attachmentBudget = limits.attachmentChars ?? Infinity;
+  const attachmentPerFileBudget = limits.attachmentPerFileChars ?? Infinity;
 
   const loadedSkills = await loadSelectedSkillText(rootDir, promptSkills, { maxTotalChars: skillLimit, maxPerSkillChars: skillLimit });
   const skillTexts = [];
@@ -680,7 +670,7 @@ export async function assemblePrompt({
   const renderedAttachmentManifest = renderAttachmentManifest(selectedCurrentManifest, { artifactRoot: attachmentArtifactRoot });
   const renderedProfileFiles = modContext
     ? renderModRecords(modContext.profileFiles, { ownerModId: modContext.ownerModId, kind: 'profile', totalBudget: limits.modProfileFilesChars ?? limits.profileFilesChars, perFileBudget: limits.modProfileFileChars ?? limits.profileFileChars })
-    : renderProfileFilesBudgeted(profileFiles, { totalBudget: profileFilesLimit, perFileBudget: profileFilePerFileLimit });
+    : renderProfileFiles(profileFiles);
   const renderedModContext = modContext
     ? renderModRecords(modContext.context, { ownerModId: modContext.ownerModId, kind: 'context', totalBudget: limits.modContextChars, perFileBudget: limits.modContextFileChars })
     : null;
@@ -705,7 +695,7 @@ export async function assemblePrompt({
     section('action-output-contract', outputMode === 'proposal' ? renderActionProposalContract() : ''),
     section('conversation', renderedConversation),
     section('historical-execution-evidence', historicalEvidence),
-    section('prior-conversation-summary', clampText(renderPriorConversationSummary(conversation), limits.priorSummaryChars ?? 4_000)),
+    section('prior-conversation-summary', hasPreparedConversation ? renderPriorConversationSummary(conversation) : clampText(renderPriorConversationSummary(conversation), limits.priorSummaryChars ?? 4_000)),
     section('support-group-channel', renderGroupChannel(supportContext?.groupChannel || null, limits.groupChannelChars ?? 12_000)),
     section('support-dream-preload', modContext ? '' : renderDreamPreload(supportContext?.dreamPreload || null)),
     section('support-working-context', modContext ? '' : renderWorkingContext(recoveryContext && workingContext ? { ...workingContext, interruptedRun: null } : workingContext, limits.workingContextChars ?? 0)),

@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ConfirmProvider } from '../../app/ConfirmDialog';
 import { Forge } from './ForgePage';
@@ -50,6 +50,8 @@ function setup({
   jobs = [] as any[],
   savedPortraits = portraits,
   artifactCapability = true,
+  maxImages = 6,
+  videoOptions = undefined as any,
 } = {}) {
   posts = [];
   writes = [];
@@ -61,9 +63,10 @@ function setup({
         ? {
             ...m,
             available,
+            videoOptions,
             referenceArtifacts: {
               available: artifactCapability && m.modelId === 'veo',
-              maxImages: 6,
+              maxImages,
             },
           }
         : m,
@@ -110,7 +113,18 @@ function setup({
     </ConfirmProvider>,
   );
   fireEvent.click(screen.getByRole('tab', { name: /Image/ }));
-  return () => {
+  return (newMax?: number) => {
+    if (newMax !== undefined) {
+      catalog = {
+        ...catalog,
+        models: catalog.models.map((model) =>
+          model.kind === 'video'
+            ? { ...model, referenceArtifacts: { available: true, maxImages: newMax } }
+            : model,
+        ),
+      };
+      return;
+    }
     catalog = { ...catalog, agentReferenceImages: [], operatorReferenceImage: null as any };
   };
 }
@@ -144,6 +158,39 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 describe('saved reference photos in Forge video and image', () => {
+  it('keeps the first photo selection when the catalog exposes the controls', async () => {
+    setup();
+    const selected = vi.fn();
+    const observer = new MutationObserver(() => {
+      const summary = screen.queryByText('Reference photos', { selector: 'summary' });
+      const fieldset = summary?.closest('details')?.querySelector('fieldset');
+      if (!summary || !fieldset || fieldset.disabled) return;
+      observer.disconnect();
+      fireEvent.click(summary);
+      fireEvent.click(ref());
+      selected();
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+    try {
+      await waitFor(() => expect(selected).toHaveBeenCalledOnce());
+      await act(async () => {});
+      expect((ref() as HTMLInputElement).checked).toBe(true);
+      fireEvent.click(ref('operator'));
+      const summary = screen.getByText(/^Reference photos/, { selector: 'summary' });
+      fireEvent.click(summary);
+      expect(summary.closest('details')!.open).toBe(false);
+      expect(summary.textContent).toContain('2 selected');
+      submit('Image');
+      await waitFor(() =>
+        expect(posts[0]).toMatchObject({
+          referenceAgentIds: ['smatchet'],
+          useOperatorReferenceImage: true,
+        }),
+      );
+    } finally {
+      observer.disconnect();
+    }
+  });
   it.each(['Image', 'Video'])(
     'starts closed and submits the folded photo selection in %s',
     async (mode) => {
@@ -489,6 +536,88 @@ describe('existing Forge image references for video', () => {
       { jobId: 'source', artifactId: 'artifact-source' },
     ]);
     expect(posts[0].useOperatorReferenceImage).toBe(true);
+  });
+  it.each([
+    { name: 'standard 1.5', maxImages: 14, workflowMax: 14 },
+    { name: 'legacy', maxImages: 7, workflowMax: 7 },
+    { name: 'Lite', maxImages: 1, workflowMax: 1 },
+    { name: 'Google', maxImages: 6, workflowMax: undefined },
+    { name: 'workflow stricter than model', maxImages: 14, workflowMax: 1 },
+  ])(
+    'honors catalog bounds for $name across mixed selection and submission',
+    async ({ maxImages, workflowMax }) => {
+      const limit = workflowMax ?? maxImages;
+      setup({
+        maxImages,
+        videoOptions:
+          workflowMax === undefined
+            ? undefined
+            : {
+                defaultWorkflow: 'reference-to-video',
+                defaultReferenceWorkflow: 'reference-to-video',
+                workflows: [
+                  {
+                    id: 'reference-to-video',
+                    minImages: 1,
+                    maxImages: workflowMax,
+                    durationSeconds: { min: 1, max: 15, default: 10 },
+                    aspectRatios: ['16:9'],
+                    resolutions: ['720p'],
+                    defaults: { aspectRatio: '16:9', resolution: '720p' },
+                  },
+                ],
+              },
+        jobs: [imageJob()],
+        savedPortraits: Array.from({ length: 15 }, (_, i) => ({
+          agentId: `p${i}`,
+          agentName: `Person ${i}`,
+          id: `p${i}`,
+        })),
+      });
+      await screen.findByRole('button', { name: 'Use as video reference' });
+      await addImage();
+      for (let i = 0; i < limit - 1; i++) fireEvent.click(ref(`Person ${i}`));
+      expect(ref(`Person ${limit - 1}`).hasAttribute('disabled')).toBe(true);
+      expect(ref('operator').hasAttribute('disabled')).toBe(true);
+      expect(screen.getByRole('button', { name: 'Add Forge image' }).hasAttribute('disabled')).toBe(
+        true,
+      );
+      fireEvent.click(screen.getByRole('button', { name: 'Remove source.png reference' }));
+      expect(ref('operator').hasAttribute('disabled')).toBe(false);
+      fireEvent.click(ref('operator'));
+      submit();
+      await waitFor(() => expect(posts).toHaveLength(1));
+      expect(posts[0].referenceAgentIds ?? []).toEqual(
+        Array.from({ length: limit - 1 }, (_, i) => `p${i}`),
+      );
+      expect(posts[0].useOperatorReferenceImage).toBe(true);
+      expect(posts[0]).not.toHaveProperty('referenceArtifacts');
+      expect(posts[0]).not.toHaveProperty('videoOptions');
+    },
+  );
+  it('blocks submission after a catalog refresh lowers the limit, without trapping selected references', async () => {
+    const updateLimit = setup({
+      maxImages: 14,
+      savedPortraits: Array.from({ length: 15 }, (_, i) => ({
+        agentId: `p${i}`,
+        agentName: `Person ${i}`,
+        id: `p${i}`,
+      })),
+    });
+    await screen.findByRole('checkbox', { name: 'Use Person 0 reference photo' });
+    tab('video');
+    for (let i = 0; i < 14; i++) fireEvent.click(ref(`Person ${i}`));
+    updateLimit(7);
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    await screen.findByText(
+      'Video supports up to 7 reference images. Remove a reference to continue.',
+    );
+    submit();
+    expect(posts).toHaveLength(0);
+    for (let i = 7; i < 14; i++) fireEvent.click(ref(`Person ${i}`));
+    submit();
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0].referenceAgentIds).toHaveLength(7);
   });
   it('filters deleted sources on refresh before request construction', async () => {
     const jobs = [imageJob()];

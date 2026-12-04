@@ -488,9 +488,10 @@ export function Forge({
     referenceState?.scope === referenceScope &&
     referenceState.operator
   );
-  useEffect(() => {
-    setReferenceState(null);
-  }, [referenceScope]);
+  // Retire the previous scope before the new controls commit. A passive reset
+  // can erase the first photo selected as the catalog exposes those controls.
+  if (referenceState?.scope !== referenceScope)
+    setReferenceState({ scope: referenceScope, agentIds: [], operator: false });
   const videoModels = models.filter((model) => model.kind === 'video' && model.available);
   const videoSelection = selections.video;
   const videoModel = videoSelection
@@ -506,7 +507,7 @@ export function Forge({
           return job && artifact && eligibleVideoReference(job, artifact);
         })
       : [];
-  const videoReferenceLimit = Math.min(6, videoModel?.referenceArtifacts?.maxImages ?? 6);
+  const videoReferenceLimit = videoModel?.referenceArtifacts?.maxImages ?? Infinity;
   const portraitCount = referenceAgentIds.length + Number(useOperatorReferenceImage);
   const videoImageCount = artifactReferences.length + (mode === 'video' ? portraitCount : 0);
   const capability = videoModel?.videoOptions;
