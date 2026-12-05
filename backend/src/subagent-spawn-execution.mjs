@@ -4,6 +4,7 @@ import { resolveModelConfig } from './config.mjs';
 import { CLAUDE_SELECTION_ACTIONS, validateClaudeModelSelection } from './claude-model-selection.mjs';
 import { compactSubagentEvidence, evidenceDeliveryCounts } from './subagent-evidence.mjs';
 import { CODEX_SELECTION_ACTIONS, validateCodexModelSelection } from './codex-model-selection.mjs';
+import { ANTIGRAVITY_SELECTION_ACTIONS, validateAntigravityModelSelection } from './antigravity-model-selection.mjs';
 import { GEMINI_SELECTION_ACTIONS, validateGeminiModelSelection } from './gemini-model-selection.mjs';
 import { projectModelRecoveryMetadata } from './model-recovery-projection.mjs';
 import { createHash, randomUUID } from 'node:crypto';
@@ -30,8 +31,8 @@ function compactText(value, maxChars) {
 [${text.length - maxChars} chars omitted]` : text;
 }
 
-const NATIVE_HARNESSES = ['codex', 'claude', 'gemini'];
-const NATIVE_SELECTION_ACTIONS = Object.freeze({ ...CODEX_SELECTION_ACTIONS, ...CLAUDE_SELECTION_ACTIONS, ...GEMINI_SELECTION_ACTIONS });
+const NATIVE_HARNESSES = ['codex', 'claude', 'gemini', 'antigravity'];
+const NATIVE_SELECTION_ACTIONS = Object.freeze({ ...CODEX_SELECTION_ACTIONS, ...CLAUDE_SELECTION_ACTIONS, ...GEMINI_SELECTION_ACTIONS, ...ANTIGRAVITY_SELECTION_ACTIONS });
 
 const SALVAGED_EVIDENCE_BUDGET = 36_000;
 const SALVAGED_EVIDENCE_SINGLE_TEXT = 4_000;
@@ -249,14 +250,14 @@ export async function executeSpawnSubagentTool({
   const profile = selection.profile;
   blockers.push(...selection.blockers);
   const harness = profile?.harness ?? args.harness ?? settings.defaultHarness;
-  if (['codex', 'claude', 'gemini'].includes(harness) && !settings[`${harness}Enabled`]) blockers.push(`${harness}_minions_disabled`);
+  if (NATIVE_HARNESSES.includes(harness) && !settings[`${harness}Enabled`]) blockers.push(`${harness}_minions_disabled`);
   const defaultModel = settings[`${harness}Model`];
   const modelLocked = settings[`${harness}ModelLocked`] === true;
   const configuredModel = modelLocked ? defaultModel : profile?.model ?? defaultModel;
-  if (!['burrow', 'codex', 'claude', 'gemini'].includes(harness)) blockers.push('subagent_harness_invalid');
+  if (!['burrow', ...NATIVE_HARNESSES].includes(harness)) blockers.push('subagent_harness_invalid');
   if (!task) blockers.push('subagent_task_required');
   if (!dataRoot) blockers.push('subagent_data_root_required');
-  if (!['codex','claude','gemini'].includes(harness) && !modelConfig && !configuredModel) blockers.push('subagent_model_config_required');
+  if (!NATIVE_HARNESSES.includes(harness) && !modelConfig && !configuredModel) blockers.push('subagent_model_config_required');
 
   // Explicit operation selection wins over a compatibility profile host.
   let hostExecutionContext = executionContext;
@@ -271,11 +272,15 @@ export async function executeSpawnSubagentTool({
     hostResolution = { blockers: [error.message] };
   }
   blockers.push(...hostResolution.blockers);
+  const antigravityTransportUnavailable = !hostResolution.blockers.length && harness === 'antigravity'
+    && resolveNativeFilesystemExecutionTarget(hostExecutionContext || {}).kind === 'remote'
+    && typeof hostExecutionContext?.processExecutionController?.codexRpc !== 'function';
+  if (antigravityTransportUnavailable) blockers.push('antigravity_remote_transport_unavailable');
 
   const requestedModel = compactString(args.model || args.modelId || args.model_id) || null;
   const native = NATIVE_HARNESSES.includes(harness);
   let childModelConfig = native ? null : modelConfig;
-  if (!selection.blockers.length && (native || harness === 'burrow')) {
+  if (!selection.blockers.length && (harness !== 'antigravity' || settings.antigravityEnabled) && (native || harness === 'burrow')) {
     if (modelLocked && ((requestedModel && requestedModel !== configuredModel.model)
       || (profile?.model && (profile.model.model !== configuredModel.model || profile.model.connectionId !== configuredModel.connectionId)))) {
       childModelConfig = null;
@@ -289,7 +294,8 @@ export async function executeSpawnSubagentTool({
       const pair = configuredModel && requestedModel ? { ...configuredModel, model: requestedModel } : configuredModel;
       try {
         if (native) {
-          const validate = harness === 'claude' ? validateClaudeModelSelection : harness === 'gemini' ? validateGeminiModelSelection : validateCodexModelSelection;
+          const validate = harness === 'antigravity' ? validateAntigravityModelSelection
+            : harness === 'claude' ? validateClaudeModelSelection : harness === 'gemini' ? validateGeminiModelSelection : validateCodexModelSelection;
           childModelConfig = await validate(executionContext?.stores?.models, pair);
         } else {
           await validateBurrowProfileModel(executionContext?.stores?.models, pair);
@@ -322,9 +328,9 @@ export async function executeSpawnSubagentTool({
 
   let target = null;
   let targetWarnings = [];
-  if (hostResolution.blockers.length) {
-    // The profile named a host this agent cannot reach. Probing the inherited
-    // host would validate the target somewhere the child will never run.
+  if (hostResolution.blockers.length || antigravityTransportUnavailable) {
+    // Host selection or transport failed. Do not probe a workspace for a
+    // native child that cannot dispatch there.
   } else if (!args.target || typeof args.target !== 'object') {
     blockers.push('invalid_target:target_required');
   } else {
@@ -358,7 +364,7 @@ export async function executeSpawnSubagentTool({
       resolvedModel: modelSelection.resolvedModel,
       ...(() => {
         const actions = blockers.map(code => code === `${harness}_model_locked`
-          ? `The ${harness === 'burrow' ? 'Burrow' : harness === 'codex' ? 'Codex' : harness === 'claude' ? 'Claude' : 'Gemini'} model is locked to ${configuredModel.model} in Minion settings.`
+          ? `The ${harness === 'burrow' ? 'Burrow' : harness === 'codex' ? 'Codex' : harness === 'claude' ? 'Claude' : harness === 'antigravity' ? 'Antigravity' : 'Gemini'} model is locked to ${configuredModel.model} in Minion settings.`
           : minionProfileAction(code) || (native ? NATIVE_SELECTION_ACTIONS[code] : null)).filter(Boolean);
         return actions.length ? { summary: actions.join(' ') } : {};
       })(),
@@ -501,9 +507,9 @@ export async function executeSpawnSubagentTool({
   let childRun;
   try {
     abortSignal?.throwIfAborted();
-    if (!['codex','claude','gemini'].includes(harness) && remoteExecution && typeof childRunner !== 'function') throw new Error('subagent_child_runner_required');
+    if (!NATIVE_HARNESSES.includes(harness) && remoteExecution && typeof childRunner !== 'function') throw new Error('subagent_child_runner_required');
     // Load the composed worker only at dispatch: it depends on proposal-execution.
-    const nativeHarness = ['codex','claude','gemini'].includes(harness);
+    const nativeHarness = NATIVE_HARNESSES.includes(harness);
     const runCodexChild = nativeHarness
       ? (await import('./subagent-worker-runner.mjs')).runSpawnSubagentChild : null;
     childRun = nativeHarness
@@ -521,14 +527,14 @@ export async function executeSpawnSubagentTool({
       result: { ok: false, summary: 'Minion child failed to start or dispatch.', blockers: [`subagent_child_dispatch_failed:${code}`], warnings: [], evidence: [], artifacts: [], changedFiles: [], memoryWrites: [], sideEffectsApplied: false },
     };
   }
-  if (['codex','claude','gemini'].includes(harness)) {
+  if (NATIVE_HARNESSES.includes(harness)) {
     childRun.spawned = Boolean(childRun.result?.spawned);
     childRun.cancelled = Boolean(childRun.result?.cancelled);
   }
   let childResult = childRun.result || { ok: false, summary: 'Minion returned no result.', blockers: ['subagent_result_missing'], warnings: [], evidence: [], artifacts: [], changedFiles: [], memoryWrites: [], sideEffectsApplied: false };
-  if (['codex','claude','gemini'].includes(harness) && childResult.model) {
+  if (native && (childResult.model || harness === 'antigravity')) {
     childModelSelection = { ...childModelSelection, requestedModel: childModelConfig.model,
-      resolvedModel: childResult.model.actual, resolvedConnectionId: childResult.model.resolvedConnectionId || childResult.model.connectionId,
+      resolvedModel: childResult.model?.actual || null, resolvedConnectionId: childResult.model?.resolvedConnectionId || childResult.model?.connectionId || null,
       logicalConnectionId: childModelConfig.connectionId };
   }
   // Dispatch/process cancellation can lose the IPC terminal payload. Recover

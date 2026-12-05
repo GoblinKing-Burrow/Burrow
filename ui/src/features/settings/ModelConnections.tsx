@@ -2,7 +2,8 @@ import { useEffect, useState, type ReactNode } from 'react';
 import './modelsWorkspace.css';
 import { createPortal } from 'react-dom';
 import type { SavedProvider } from '../../app/types';
-import { ModelConnectionOAuthDialog } from './ModelConnectionOAuthDialog';
+import { AntigravitySignIn } from './AntigravitySignIn';
+import { ModelProviderOAuthDialog } from './ModelConnectionOAuthDialog';
 import {
   ModelCapabilityEditor,
   ModelResults,
@@ -34,6 +35,9 @@ export function ModelConnections({
     loadBalancing,
   });
   const [connectionExpanded, setConnectionExpanded] = useState(false);
+  const [antigravityTarget, setAntigravityTarget] = useState<
+    { connectionId: string } | { provider: string } | null
+  >(null);
   useEffect(() => {
     setConnectionExpanded(false);
   }, [editor.editingId]);
@@ -43,7 +47,9 @@ export function ModelConnections({
     (item) => isProviderPool(item.apiType) === loadBalancing,
   );
   const apiTypes = modelConnectionApiTypes.filter(
-    (type) => isProviderPool(type.value) === loadBalancing,
+    (type) =>
+      isProviderPool(type.value) === loadBalancing &&
+      (!editor.editingId || editor.antigravity || type.value !== 'antigravity'),
   );
   const selectedModel =
     editor.availableModels.find((model) => model.id === editor.selectedModelId) ?? null;
@@ -133,7 +139,10 @@ export function ModelConnections({
               <Field label={loadBalancing ? 'Pool type' : 'API type'}>
                 <select
                   value={editor.apiType}
-                  disabled={editor.requestState === 'saving'}
+                  disabled={
+                    editor.requestState === 'saving' ||
+                    Boolean(editor.editingId && editor.antigravity)
+                  }
                   onChange={(event) => editor.setApiType(event.target.value)}
                 >
                   {apiTypes.map((type) => (
@@ -144,7 +153,7 @@ export function ModelConnections({
                 </select>
               </Field>
             </div>
-            {!editor.poolConnection && (
+            {!editor.poolConnection && !editor.antigravity && (
               <div className="field-pair">
                 <Field label="URL">
                   <input
@@ -173,7 +182,7 @@ export function ModelConnections({
                 </Field>
               </div>
             )}
-            {!editor.poolConnection && (
+            {!editor.poolConnection && !editor.antigravity && (
               <div className="oauth-shortcuts">
                 <button
                   className={`oauth-trigger${editor.apiType !== 'anthropic-messages' ? ' active' : ''}`}
@@ -191,7 +200,22 @@ export function ModelConnections({
                   <span>Anthropic OAuth</span>
                   <small>Claude Code login</small>
                 </button>
+                {!editor.editingId && (
+                  <button
+                    className="oauth-trigger"
+                    type="button"
+                    onClick={() => editor.setApiType('antigravity')}
+                  >
+                    <span>Antigravity OAuth</span>
+                    <small>Sign in with Google</small>
+                  </button>
+                )}
               </div>
+            )}
+            {editor.editingId && editor.antigravity && (
+              <p role="status">
+                {editor.antigravityAuthenticated ? 'Signed in with Google' : 'Not signed in'}
+              </p>
             )}
             {editor.editingId &&
               editor.oauthConnection &&
@@ -251,24 +275,51 @@ export function ModelConnections({
                 Cancel
               </button>
             )}
-            <button
-              className="secondary"
-              onClick={() => void editor.connect()}
-              disabled={!editor.connectionReady || editor.requestState !== 'idle'}
-            >
-              {editor.requestState === 'connecting' ? 'Connecting…' : 'Connect'}
-            </button>
-            <button
-              className="primary"
-              onClick={() => void editor.saveProvider()}
-              disabled={
-                !editor.connectionReady ||
-                !editor.availableModels.some((model) => model.selected !== false) ||
-                editor.requestState !== 'idle'
-              }
-            >
-              {editor.requestState === 'saving' ? 'Saving…' : 'Save'}
-            </button>
+            {editor.antigravity && (
+              <button
+                type="button"
+                className={editor.antigravityAuthenticated ? 'secondary' : 'primary'}
+                disabled={!editor.provider.trim() || editor.requestState !== 'idle'}
+                onClick={() =>
+                  setAntigravityTarget(
+                    editor.editingId
+                      ? { connectionId: editor.editingId }
+                      : { provider: editor.provider.trim() },
+                  )
+                }
+              >
+                {editor.antigravityAuthenticated ? 'Reconnect' : 'Sign in with Google'}
+              </button>
+            )}
+            {(!editor.antigravity || editor.antigravityAuthenticated) && (
+              <button
+                className="secondary"
+                onClick={() => void editor.connect()}
+                disabled={!editor.connectionReady || editor.requestState !== 'idle'}
+              >
+                {editor.antigravity
+                  ? editor.requestState === 'connecting'
+                    ? 'Discovering…'
+                    : 'Discover models'
+                  : editor.requestState === 'connecting'
+                    ? 'Connecting…'
+                    : 'Connect'}
+              </button>
+            )}
+            {(!editor.antigravity || editor.editingId) && (
+              <button
+                className="primary"
+                onClick={() => void editor.saveProvider()}
+                disabled={
+                  !editor.connectionReady ||
+                  (!editor.antigravity &&
+                    !editor.availableModels.some((model) => model.selected !== false)) ||
+                  editor.requestState !== 'idle'
+                }
+              >
+                {editor.requestState === 'saving' ? 'Saving…' : 'Save'}
+              </button>
+            )}
           </div>
           {editor.requestError && (
             <p className="settings-request-error" role="alert">
@@ -284,6 +335,7 @@ export function ModelConnections({
               </h3>
               <ModelResults
                 compact
+                allowManual={!editor.antigravity}
                 models={editor.availableModels}
                 manualModel={editor.manualModel}
                 onManualModelChange={editor.setManualModel}
@@ -300,13 +352,20 @@ export function ModelConnections({
           </section>
         )}
         {editor.oauthModal && (
-          <ModelConnectionOAuthDialog
+          <ModelProviderOAuthDialog
             kind={editor.oauthModal}
             editingId={editor.editingId}
             apiType={editor.apiType}
             onClose={() => editor.setOauthModal(null)}
             openAi={editor.openAiFlow}
             claude={editor.claudeFlow}
+          />
+        )}
+        {antigravityTarget && (
+          <AntigravitySignIn
+            target={antigravityTarget}
+            onAuthorized={editor.acceptAntigravity}
+            onClose={() => setAntigravityTarget(null)}
           />
         )}
         {mcpConnections}

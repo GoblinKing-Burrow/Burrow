@@ -1,6 +1,6 @@
 import { classifyModelFailure } from '../../src/model-failure.mjs';
 
-export function createSettingsRoutes({ globalProfileDocuments, timezoneSettings, saveTimezoneSettings, readJsonBody, sendJson, modelConnections, claudeCliCredentialStatus, importClaudeCliCredential, startOpenAiOAuthLoginApi, openAiOAuthLoginStatus, submitOpenAiOAuthLoginApi, cancelOpenAiOAuthLoginApi, startClaudeCodeLoginApi, claudeCodeLoginStatus, submitClaudeCodeLoginApi, cancelClaudeCodeLoginApi, importClaudeCodeLoginApi, mcpConnections, discoverMcpConnection, diagnoseMcpConnection, saveMcpConnection, removeMcpConnection, agentMcpTools, saveAgentMcpTools, agentModelSelection, saveAgentModelSelection, agentMinionModelSelection, saveAgentMinionModelSelection, agentMinionSettings, saveAgentMinionSettings, globalMinionSettings, saveGlobalMinionSettings, minionProfiles, createMinionProfile, updateMinionProfile, archiveSummaryModelSelection, saveArchiveSummaryModelSelection, discoverModelConnection, saveModelConnection, removeModelConnection, setupStatus, completeSetup, completeSetupOperation, listSkills, createSkill, getSkill, updateSkill, deleteSkill, agentSkills, saveAgentSkills } = {}) {
+export function createSettingsRoutes({ globalProfileDocuments, timezoneSettings, saveTimezoneSettings, antigravityOAuth, readJsonBody, sendJson, modelConnections, claudeCliCredentialStatus, importClaudeCliCredential, startOpenAiOAuthLoginApi, openAiOAuthLoginStatus, submitOpenAiOAuthLoginApi, cancelOpenAiOAuthLoginApi, startClaudeCodeLoginApi, claudeCodeLoginStatus, submitClaudeCodeLoginApi, cancelClaudeCodeLoginApi, importClaudeCodeLoginApi, mcpConnections, discoverMcpConnection, diagnoseMcpConnection, saveMcpConnection, removeMcpConnection, agentMcpTools, saveAgentMcpTools, agentModelSelection, saveAgentModelSelection, agentMinionModelSelection, saveAgentMinionModelSelection, agentMinionSettings, saveAgentMinionSettings, globalMinionSettings, saveGlobalMinionSettings, minionProfiles, createMinionProfile, updateMinionProfile, archiveSummaryModelSelection, saveArchiveSummaryModelSelection, discoverModelConnection, saveModelConnection, removeModelConnection, setupStatus, completeSetup, completeSetupOperation, listSkills, createSkill, getSkill, updateSkill, deleteSkill, agentSkills, saveAgentSkills } = {}) {
   const resultResponse = (res, result, success = 200) => {
     sendJson(res, result.ok ? success : (result.status || 500), result);
     return true;
@@ -35,6 +35,18 @@ export function createSettingsRoutes({ globalProfileDocuments, timezoneSettings,
       if (req.method === 'PUT') return resultResponse(res, await invoke(async () => saveAgentSkills(agentId, await readJsonBody(req))));
     }
     if (req.method === 'GET' && url.pathname === '/api/settings/model-connections') { sendJson(res, 200, await modelConnections()); return true; }
+    const antigravityOAuthPath = '/api/settings/model-connections/antigravity-oauth';
+    if (antigravityOAuth && (url.pathname === antigravityOAuthPath || url.pathname.startsWith(`${antigravityOAuthPath}/`))) {
+      res.setHeader('Cache-Control', 'no-store');
+      if (req.method === 'GET' && url.pathname === `${antigravityOAuthPath}/hosts`) return resultResponse(res, { ok: true, hosts: [] });
+      if (req.method === 'GET' && url.pathname === antigravityOAuthPath) return resultResponse(res, await antigravityOAuth.status());
+      if (req.method === 'DELETE' && url.pathname === antigravityOAuthPath) return resultResponse(res, await antigravityOAuth.remove());
+      if (req.method === 'POST' && url.pathname === `${antigravityOAuthPath}/start`) return resultResponse(res, await antigravityOAuth.start(await readJsonBody(req)));
+      const match = /^\/([a-f0-9-]+)\/(submit-code|cancel)$/.exec(url.pathname.slice(antigravityOAuthPath.length));
+      if (req.method === 'POST' && match?.[2] === 'submit-code') return resultResponse(res, await antigravityOAuth.submit(match[1], (await readJsonBody(req))?.code));
+      if (req.method === 'POST' && match?.[2] === 'cancel') return resultResponse(res, await antigravityOAuth.cancel(match[1]));
+      return resultResponse(res, { ok: false, status: 404, error: 'not_found' });
+    }
     if (req.method === 'GET' && url.pathname === '/api/settings/model-connections/claude-cli-credential') { sendJson(res, 200, await claudeCliCredentialStatus()); return true; }
     if (req.method === 'POST' && url.pathname === '/api/settings/model-connections/import-claude-cli-credential') { return resultResponse(res, await importClaudeCliCredential(await readJsonBody(req))); }
     if (req.method === 'POST' && url.pathname === '/api/settings/model-connections/openai-oauth/start') { return resultResponse(res, await startOpenAiOAuthLoginApi(await readJsonBody(req))); }
