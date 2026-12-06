@@ -612,8 +612,22 @@ function AppContent() {
     });
   };
   // AgentSchedules calls this inside the existing unsaved-navigation guard.
-  // Match task dispatch: select the parent agent and its exact saved session.
-  const openScheduledChat = (targetSessionId: string, agentId: string) => {
+  // Reopen shared rooms as group tabs; individual receipts use the exact parent-agent session.
+  const openScheduledChat = (targetSessionId: string, agentId: string, groupName?: string) => {
+    if (targetSessionId.startsWith('group-') && targetSessionId.length > 6) {
+      const channelId = targetSessionId.slice(6);
+      const existing = tabs.find((tab) => tab.kind === 'group' && tab.channelId === channelId);
+      const tabId = existing?.id ?? `group:${channelId}`;
+      setTabs((current) =>
+        current.some((tab) => tab.kind === 'group' && tab.channelId === channelId)
+          ? current
+          : [...current, { id: tabId, kind: 'group', channelId, label: groupName || 'Group chat' }],
+      );
+      setActiveTabId(tabId);
+      setActiveModId(null);
+      setPage('chat');
+      return;
+    }
     const agent = agents.find((item) => (item.resourceId ?? item.id) === agentId);
     if (!agent) {
       reportError('Could not open scheduled run: agent is unavailable.');
@@ -637,6 +651,7 @@ function AppContent() {
     >
       <div className="app-navigation-stack">
         <header className="app-header">
+          <img className="app-header-mark" src="/favicon.png" alt="" />
           <nav className="page-tabs" aria-label="Primary navigation">
             {(['chat', 'tasks', 'archive', 'brains', 'forge'] as Page[]).map((item) => (
               <button

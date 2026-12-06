@@ -1,3 +1,4 @@
+import { readGroupChannel } from '../../src/group-channel-store.mjs';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { operatorTimezone, saveOperatorTimezone } from '../../src/timezone.mjs';
@@ -43,7 +44,27 @@ export function createImportExportApplication({ stores, runtime, metadataStore: 
     runtimeConfig,
   });
 
+  async function groupImportDependencies(category, conflictPolicy) {
+    const destinations = [];
+    if (category !== undefined && (category?.schema !== 'burrow.scheduled-jobs/v1' || !Array.isArray(category.jobs) || category.jobs.some(job => !job || !/^[A-Za-z0-9._-]{1,96}$/.test(job.id || '') || job.ownerModId))) return { ok: false, status: 400, error: 'import_scheduled_jobs_format_invalid' };
+    for (const job of category?.jobs || []) {
+      if (job.groupChannelId == null) continue;
+      if (conflictPolicy === 'skip' && await stores.scheduledJobs.getJob(job.id)) continue;
+      const configuredRoot = stores.scheduledJobs.rootDir;
+      const rootDir = typeof configuredRoot === 'function' ? await configuredRoot() : configuredRoot;
+      let channel;
+      try { channel = rootDir && await readGroupChannel({ rootDir, id: job.groupChannelId }); } catch { /* invalid imported room IDs are not paths */ }
+      if (!channel?.participantAgentIds.includes(job.agentId)) return { ok: false, status: 400,
+        error: 'import_scheduled_job_group_unavailable', details: { jobId: job.id, channelId: job.groupChannelId,
+          message: 'Group schedules require an existing room containing the scheduled agent on this deployment. Room transcripts are not configuration exports.' } };
+      destinations.push({ jobId: job.id, channelId: channel.id, name: channel.name });
+    }
+    return { ok: true, destinations };
+  }
+
   async function importPreview(decoded, conflictPolicy) {
+    const groups = await groupImportDependencies(decoded.payload.categories['scheduled-jobs'], conflictPolicy);
+    if (!groups.ok) return groups;
     const supported = decoded.categories.filter((id) => IMPORT_SUPPORTED_CATEGORIES.has(id));
     const unsupported = decoded.categories.filter((id) => !IMPORT_SUPPORTED_CATEGORIES.has(id));
     let uiAuth = null;
@@ -68,7 +89,7 @@ export function createImportExportApplication({ stores, runtime, metadataStore: 
       regrantRequired: mcpConnections.length > 0,
       message: 'MCP tool grants are deployment-local and are not imported. Regrant access deliberately on this deployment.',
     } : null;
-    return { ok: true, format: decoded.payload.manifest.format, encrypted: decoded.encrypted, categories: decoded.categories, supported, unsupported, conflictPolicy, requiresConfirmation: true, redacted: Boolean(decoded.payload.manifest.redacted), uiAuth, mcpAuthorization };
+    return { ok: true, format: decoded.payload.manifest.format, encrypted: decoded.encrypted, categories: decoded.categories, supported, unsupported, conflictPolicy, requiresConfirmation: true, redacted: Boolean(decoded.payload.manifest.redacted), uiAuth, mcpAuthorization, ...(groups.destinations.length ? { groupDestinations: groups.destinations } : {}) };
   }
   async function applyImport(decoded, { conflictPolicy = 'error' } = {}) {
     const categories = Object.fromEntries(decoded.categories.map(id => [id, decoded.payload.categories[id]]));
@@ -88,6 +109,9 @@ export function createImportExportApplication({ stores, runtime, metadataStore: 
       return { ok: false, status: 400, error: 'import_agents_format_invalid', details: { expected: 'burrow.agents-and-profiles/v2' } };
     }
     if (Object.hasOwn(categories, 'scheduled-jobs') && (categories['scheduled-jobs']?.schema !== 'burrow.scheduled-jobs/v1' || !Array.isArray(categories['scheduled-jobs'].jobs) || categories['scheduled-jobs'].jobs.some(job => !job || !/^[A-Za-z0-9._-]{1,96}$/.test(job.id || '') || job.ownerModId))) return { ok: false, status: 400, error: 'import_scheduled_jobs_format_invalid' };
+    const groups = await groupImportDependencies(categories['scheduled-jobs'], conflictPolicy);
+    if (!groups.ok) return groups;
+    if ((categories.agents?.records || []).some(agent => Object.hasOwn(agent, 'preferencesMode') && !['auto', 'manual'].includes(agent.preferencesMode))) return { ok: false, status: 400, error: 'agent_preferences_mode_invalid' };
     if (Object.hasOwn(categories, 'skills') && (categories.skills?.schema !== 'burrow.skills/v1' || !Array.isArray(categories.skills.records) || !Array.isArray(categories.skills.assignments) || categories.skills.records.some(skill => !skill || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(skill.id || '') || skill.storage && skill.storage !== 'postgres' || skill.contentOwner && skill.contentOwner !== 'operator'))) return { ok: false, status: 400, error: 'import_skills_format_invalid' };
     if (categories.skills?.assignments.some(assignment => !assignment || typeof assignment.agentId !== 'string' || !Array.isArray(assignment.assignedSkillIds) || assignment.assignedSkillIds.some(id => !categories.skills.records.some(skill => skill.id === id)))) return { ok: false, status: 400, error: 'import_skill_assignments_invalid' };
     for (const records of [categories['scheduled-jobs']?.jobs, categories.skills?.records]) {
@@ -199,7 +223,12 @@ export function createImportExportApplication({ stores, runtime, metadataStore: 
         // Existing legacy data stays untouched.
         if (!modOwned && profileDocuments.length) {
           const profileStore = profilesStore();
-          try { await write(`agents:${agent.id}:profiles`, () => profileStore.replace(agent.id, profileDocuments.filter((item) => AGENT_PROFILE_KINDS.includes(String(item?.kind || '').toUpperCase())).map((item) => ({ ...item, kind: String(item.kind).toUpperCase() })))); } finally { await profileStore.close(); }
+          try { await write(`agents:${agent.id}:profiles`, () => profileStore.replace(agent.id, profileDocuments.filter((item) => AGENT_PROFILE_KINDS.includes(String(item?.kind || '').toUpperCase())).map((item) => ({ ...item, kind: String(item.kind).toUpperCase() })), { preferencesMode: agent.preferencesMode })); } finally { await profileStore.close(); }
+        }
+        if (!modOwned && !profileDocuments.length && agent.preferencesMode !== undefined) {
+          const profileStore = profilesStore();
+          try { await write(`agents:${agent.id}:preferences-mode`, () => profileStore.setPreferencesMode(agent.id, agent.preferencesMode)); }
+          finally { await profileStore.close(); }
         }
         if (!modOwned && agent.dreamSettings && typeof agent.dreamSettings === 'object') {
           const dreamStore = dreamSettingsStore();
@@ -302,9 +331,14 @@ export function createImportExportApplication({ stores, runtime, metadataStore: 
       const dreamStore = dreamSettingsStore();
       let profiles;
       let dreamSettings;
+      let preferencesModes;
       const modelSelections = Object.fromEntries(await Promise.all(agentRecords.map(async agent => [agent.id, { modelSelection: await modelsStore().modelSelection(agent.id), minionModelSelection: await modelsStore().modelSelection(agent.id, { minion: true }), archiveSummaryModelSelection: await archiveSummarySelection(agent.id) }])));
       try {
-        profiles = Object.fromEntries(await Promise.all(agentRecords.map(async (agent) => [agent.id, await profileStore.list(agent.id)])));
+        const snapshots = await Promise.all(agentRecords.map(async agent => [agent.id, agent.modAgent
+          ? { documents: await profileStore.list(agent.id) }
+          : await profileStore.readWithGlobalProfile(agent.id)]));
+        profiles = Object.fromEntries(snapshots.map(([id, snapshot]) => [id, snapshot.documents]));
+        preferencesModes = Object.fromEntries(snapshots.map(([id, snapshot]) => [id, snapshot.preferencesMode]));
         // Dream get() persists default settings, which a mod-owned identity must
         // never acquire just by being included in a portable export.
         dreamSettings = Object.fromEntries(await Promise.all(agentRecords.map(async (agent) => [agent.id, agent.modAgent ? null : await dreamStore.get(agent.id)])));
@@ -314,7 +348,7 @@ export function createImportExportApplication({ stores, runtime, metadataStore: 
         operator: identities.operator,
         records: agentRecords.map((agent) => {
           const identity = identitiesById.get(agent.id);
-          return { ...agent, ...modelSelections[agent.id], ...(identity ? { identityName: identity.name, avatar: identity.avatar || '' } : {}), dreamSettings: dreamSettings[agent.id] };
+          return { ...agent, ...modelSelections[agent.id], ...(!agent.modAgent ? { preferencesMode: preferencesModes[agent.id] } : {}), ...(identity ? { identityName: identity.name, avatar: identity.avatar || '' } : {}), dreamSettings: dreamSettings[agent.id] };
         }),
         profiles,
       };
@@ -343,7 +377,7 @@ export function createImportExportApplication({ stores, runtime, metadataStore: 
         externalAssignments: await Promise.all((await agentsStore().list({ includeDisabled: true })).map(async agent => ({ agentId: agent.id, assignedSkillIds: (await postgresApplication.stores.skills.assignments(agent.id)).assignedSkillIds.filter(id => !portableIds.has(id)) }))) };
     }
     if (categories.includes('scheduled-jobs')) {
-      data['scheduled-jobs'] = { schema: 'burrow.scheduled-jobs/v1', jobs: (await postgresApplication.stores.scheduledJobs.listJobs({ ownerModId: null })).map(({ id, agentId, name, prompt, cron, sessionId, modelConnectionId, model, enabled, contextMode, jobKind, taskId, extraInstructions, scheduleKind, runAt }) => ({ id, agentId, name, prompt, cron, sessionId, modelConnectionId, model, enabled, contextMode, jobKind, taskId, extraInstructions, scheduleKind, runAt })) };
+      data['scheduled-jobs'] = { schema: 'burrow.scheduled-jobs/v1', jobs: (await postgresApplication.stores.scheduledJobs.listJobs({ ownerModId: null })).map(({ id, agentId, name, prompt, cron, sessionId, groupChannelId, modelConnectionId, model, enabled, contextMode, jobKind, taskId, extraInstructions, scheduleKind, runAt }) => ({ id, agentId, name, prompt, cron, sessionId, groupChannelId, modelConnectionId, model, enabled, contextMode, jobKind, taskId, extraInstructions, scheduleKind, runAt })) };
     }
     if (categories.includes('model-connections')) {
       const store = modelsStore();
