@@ -1,3 +1,4 @@
+import { POSTGRES_MOD_CONVERSATION_SCHEMA_SQL, POSTGRES_MOD_CONVERSATION_COMMAND_SCHEMA_SQL } from './postgres-mod-conversation-store.mjs';
 import { POSTGRES_GROUP_CHANNEL_SCHEMA_SQL } from './postgres-group-channel-store.mjs';
 import { POSTGRES_MCP_APPS_SQL, POSTGRES_MCP_APP_DOCUMENTS_SQL, POSTGRES_MCP_APP_SANDBOX_SQL } from './postgres-mcp-app-store.mjs';
 import { POSTGRES_MODEL_USAGE_SQL } from './postgres-model-usage.mjs';
@@ -510,4 +511,22 @@ DELETE FROM working_memory_meta WHERE key ~ '^preference-(signals|learning|audit
 CREATE TABLE auditor_thread_views (ref UUID PRIMARY KEY, audit_id TEXT NOT NULL, project_id TEXT NOT NULL, view_text TEXT NOT NULL);
 ` },
   { version: 131, name: 'group-channel-metadata', sql: POSTGRES_GROUP_CHANNEL_SCHEMA_SQL },
+  { version: 132, name: 'scoped-mod-conversations-v1', sql: POSTGRES_MOD_CONVERSATION_SCHEMA_SQL },
+  { version: 133, name: 'scoped-mod-conversation-commands', sql: POSTGRES_MOD_CONVERSATION_COMMAND_SCHEMA_SQL },
+  { version: 134, name: 'mod-scheduled-callbacks', sql: `
+ALTER TABLE scheduled_jobs ALTER COLUMN agent_id DROP NOT NULL;
+ALTER TABLE scheduled_job_runs ALTER COLUMN agent_id DROP NOT NULL;
+ALTER TABLE scheduled_jobs ADD COLUMN callback_id TEXT;
+ALTER TABLE scheduled_jobs DROP CONSTRAINT scheduled_jobs_job_kind_check;
+ALTER TABLE scheduled_jobs DROP CONSTRAINT scheduled_jobs_target_check;
+ALTER TABLE scheduled_jobs ADD CONSTRAINT scheduled_jobs_job_kind_check CHECK (job_kind IN ('prompt','task','mod_callback'));
+ALTER TABLE scheduled_jobs ADD CONSTRAINT scheduled_jobs_target_check CHECK (
+ (job_kind='mod_callback' AND owner_mod_id IS NOT NULL AND callback_id IS NOT NULL AND callback_id ~ '^[A-Za-z0-9._-]{1,96}$'
+  AND agent_id IS NULL AND task_id IS NULL AND group_channel_id IS NULL
+  AND model_connection_id IS NULL AND model IS NULL AND prompt='' AND extra_instructions=''
+  AND schedule_kind='cron' AND session_id='default' AND context_mode='continue')
+ OR (job_kind IN ('prompt','task') AND callback_id IS NULL AND agent_id IS NOT NULL AND
+  ((job_kind='prompt' AND task_id IS NULL) OR (job_kind='task' AND task_id IS NOT NULL AND session_id='default' AND context_mode='continue'))));
+CREATE UNIQUE INDEX scheduled_jobs_mod_callback_idx ON scheduled_jobs(owner_mod_id,callback_id) WHERE job_kind='mod_callback';
+` },
 ]);
