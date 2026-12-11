@@ -1,3 +1,4 @@
+import { editToolsProfile, replaceToolsProfile } from './agent-profile-tool.mjs';
 import { compactSearchMatch } from './search-match-receipt.mjs';
 import { scheduledResultReceipt } from './scheduled-result-receipt.mjs';
 import { createHash } from 'node:crypto';
@@ -5,7 +6,8 @@ import { runtimeHeapStage } from './runtime-heap-diagnostics.mjs';
 function repeatFingerprint(call) {
   if (call?.callFingerprint) return call.callFingerprint; // computed before receipt truncation
   const args = call?.arguments || {};
-  const identity = call?.name === 'agent_update_tools_profile' ? { content: args.content } : args;
+  const identity = call?.name === editToolsProfile ? { oldText: args.oldText, newText: args.newText, expectedRevision: args.expectedRevision }
+    : call?.name === replaceToolsProfile ? { content: args.content, expectedRevision: args.expectedRevision } : args;
   return exactArgumentFingerprint({ name: call?.name, arguments: identity });
 }
 function compactToolCalls(toolCalls = []) {
@@ -416,16 +418,17 @@ function compactPromptEvidenceResult(result = {}) {
     title: typeof task?.title === 'string' ? task.title.slice(0, 500) : null,
     description: typeof task?.description === 'string' ? task.description.slice(0, CHAT_TOOL_SINGLE_EXCERPT_CHARS) : null,
     status: task?.status || null, priority: task?.priority || null,
-    assignedAgentId: task?.assignedAgentId || null, updatedAt: task?.updatedAt || null,
+    prerequisiteTaskId: task?.prerequisiteTaskId ?? null, assignedAgentId: task?.assignedAgentId || null, updatedAt: task?.updatedAt || null,
   }));
   if (result.task && typeof result.task === 'object') compact.task = {
     id: result.task.id || null, projectId: result.task.projectId || null,
     title: typeof result.task.title === 'string' ? result.task.title.slice(0, 500) : null,
     status: result.task.status || null, priority: result.task.priority || null,
-    assignedAgentId: result.task.assignedAgentId || null, updatedAt: result.task.updatedAt || null,
+    prerequisiteTaskId: result.task.prerequisiteTaskId ?? null, assignedAgentId: result.task.assignedAgentId || null, updatedAt: result.task.updatedAt || null,
   };
   // Retain only declared answer-bearing payloads, never arbitrary result graphs.
   const payloadFields = {
+    agent_read_tools_profile: ['document'], agent_update_tools_profile: ['document'], agent_replace_tools_profile: ['document'],
     projects_list: ['projects'], projects_read: ['project'], projects_create: ['project'],
     projects_update: ['project'], projects_delete: ['project'],
     runtime_context_inspect: ['environment', 'references'],

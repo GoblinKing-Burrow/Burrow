@@ -1,3 +1,4 @@
+import { toolsProfileWrites } from './agent-profile-tool.mjs';
 import { finalAnswerAfterToolLoopPrompt } from './runtime-final-synthesis-prompt.mjs';
 import { accumulateCompletionEvidence } from './completion-addendum.mjs';
 import { compactSkippedToolActions, executedToolResultPrompt } from './tool-continuation-prompt.mjs';
@@ -129,8 +130,8 @@ async function executeChatToolCalls({ model, workspaceRoot = null, rootDir = nul
       failureClass: action?.errors?.length ? 'invalid_tool_arguments' : 'tool_not_executed',
       error: reasons.join(', '),
       validationErrors: reasons,
-      ...(call.name === 'agent_update_tools_profile' && reasons.includes('content_required')
-        ? { warnings: ['No profile change was made. Do not restore or rewrite it to clear this error. Continue the original task unless you actually need to replace the profile.'] } : {}),
+      ...(toolsProfileWrites.includes(call?.name) && action?.errors?.length
+        ? { warnings: ['No profile change was made. If a profile edit is needed, read TOOLS.md and supply the revision and required edit arguments.'] } : {}),
       callId: call?.id || null,
     };
   });
@@ -342,7 +343,10 @@ export async function runPlainModelTurn({
   const completedToolCallHistory = [];
   let outputOnlyArtifact = false;
   try {
-    const adapter = recoveryAdapter = createModelRequestRecovery(modelAdapter || createModelAdapter({ config: modelConfig || {} }), {
+    // Fail at the conversational admission boundary, before constructing an
+    // empty provider adapter. No-call/modelAdapter test paths remain valid.
+    if (!modelAdapter && !modelConfig) throw Object.assign(new Error('No conversational model is available. Select a model connection and model for this agent.'), { code: 'model_selection_required' });
+    const adapter = recoveryAdapter = createModelRequestRecovery(modelAdapter || createModelAdapter({ config: modelConfig }), {
       ...modelRecoveryOptions,
       protectedValues: providerErrorSecrets(modelConfig || {}),
       beforeAttempt: beforeModelAttempt,

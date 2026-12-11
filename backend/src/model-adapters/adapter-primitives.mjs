@@ -1,3 +1,6 @@
+import { executionTargetDiscoveryHint } from '../operation-execution-context.mjs';
+import { projectModelRecoveryMetadata } from '../model-recovery-projection.mjs';
+import { sanitizeProviderMessage } from '../model-failure.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { readProviderChunk, readProviderText } from './provider-fetch.mjs';
 import { configuredProviderId, configuredProviderName } from './provider-responsiveness.mjs';
@@ -208,6 +211,10 @@ function nativeToolReceipt(result = {}) {
     if (value === null || typeof value === 'boolean' || typeof value === 'number') receipt[key] = value;
     else if (typeof value === 'string') receipt[key] = truncatedNativeText(value, 1_000);
   }
+  // Keep the rejection code stable; expose recovery guidance without echoing the rejected selector.
+  if (result.ok === false && ['execution_target_selection_invalid', 'execution_target_not_assigned'].includes(result.error)) {
+    receipt.reason = executionTargetDiscoveryHint;
+  }
   if (result.readiness && typeof result.readiness === 'object') receipt.readiness = result.readiness;
   if (result.retrieval && typeof result.retrieval === 'object') {
     const retrieval = result.retrieval;
@@ -277,12 +284,17 @@ function nativeToolReceipt(result = {}) {
   // Agent-to-agent replies are a bounded, attributed result of this tool call.
   // Keep the actual reply visible to the initiating model on native provider
   // continuations; arbitrary nested tool output remains excluded.
+  if (result?.tool === 'agent_send_message' && typeof result.error === 'string') receipt.error = sanitizeProviderMessage(result.error) || null;
   if (result?.tool === 'agent_send_message' && result?.reply && typeof result.reply === 'object') {
     receipt.recipientReply = {
       ok: result.reply.ok === true,
+      decision: result.reply.decision || null,
+      runId: result.reply.runId || null,
+      ...projectModelRecoveryMetadata(result.reply),
+      ...(typeof result.reply.retryable === 'boolean' ? { retryable: result.reply.retryable } : {}),
       ...(result.reply.roomEntryId ? { roomEntryId: result.reply.roomEntryId, fromAgentId: result.recipientAgentId } : {}),
       content: typeof result.reply.content === 'string' ? result.reply.content : null,
-      error: typeof result.reply.error === 'string' ? result.reply.error : null,
+      error: sanitizeProviderMessage(result.reply.error) || null,
     };
   }
   if (result?.tool === 'attachment_view' && result?.attachment && typeof result.attachment === 'object') {
@@ -356,7 +368,9 @@ function nativeToolReceipt(result = {}) {
     memory_rolling_search: ['project', 'agentId', 'owner', 'entersPrompt', 'results'],
     memory_working_write: ['record'],
     agent_edit_rules: ['status'],
+    agent_read_tools_profile: ['status', 'document', 'content'],
     agent_update_tools_profile: ['status', 'document'],
+    agent_replace_tools_profile: ['status', 'document'],
     session_write_handoff: ['handoff'],
     files_read: ['encoding', 'bytes', 'modifiedAt', 'offsetBytes', 'returnedBytes', 'nextOffsetBytes'],
     files_write: ['encoding', 'created', 'overwrote', 'bytesWritten'],

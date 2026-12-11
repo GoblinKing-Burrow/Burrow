@@ -3,7 +3,7 @@ import { providerIdentity, providerUsageValues } from './provider-responsiveness
 import { invokeProviderFetch, providerTiming, settleProviderDiagnostics, providerDiagnostic, providerCallback } from './provider-fetch.mjs';
 import { providerErrorSecrets, classifyModelFailure, markProviderEnvelopeFailure, providerFailureResult } from '../model-failure.mjs';
 import { apiMode, isChatGptBackendBaseUrl, isCodexBackendConfig, responsesUrl, completionUrl } from './openai-transport.mjs';
-import { toolNames, responseApiTool, messagesToResponsesInput, readResponseSseBounded, normalizeResponseChoice, normalizeChoice, validateOpenAIEnvelope } from './openai-transport.mjs';
+import { toolNames, responseApiTool, messagesToResponsesInput, readResponseSseBounded, normalizeResponseChoice, normalizeChoice, validateOpenAIEnvelope, portableResponsesOutputOrder } from './openai-transport.mjs';
 import { responseReasoningMessage, isResponsesReasoning } from './openai-reasoning.mjs';
 import { redactStructuredJsonText, redactProtectedText } from '../redaction.mjs';
 import { googleCompatibleWireModel } from './google-wire.mjs';
@@ -28,6 +28,13 @@ export function createOpenAICompatibleModelAdapter({ config = {}, fetchImpl = gl
   const url = mode === 'openai-responses' ? responsesUrl(config) : completionUrl(config);
   const model = config.model;
   const wireModel = googleCompatibleWireModel(config);
+  // Core carries selected effort in the shared reasoning envelope. Chat
+  // Completions takes it as a top-level field, unlike the Responses API.
+  let wireExtra = config.extra || {};
+  if (mode === 'openai-chat-completions' && wireExtra.reasoning?.effort !== undefined) {
+    const { reasoning, ...extra } = wireExtra;
+    wireExtra = { ...extra, reasoning_effort: extra.reasoning_effort ?? reasoning.effort };
+  }
   const ENCRYPTED_INCLUDE = 'reasoning.encrypted_content';
   const configuredIncludes = Array.isArray(config.extra?.include) ? config.extra.include : [];
   let publicOpenAI = false;
@@ -42,7 +49,7 @@ export function createOpenAICompatibleModelAdapter({ config = {}, fetchImpl = gl
     if (!message) return message;
     if (Array.isArray(message?.responsesOutputOrder) && message.responsesOutputOwner !== reasoningOwner && !estimate) {
       const { responsesOutputOwner: _orderOwner, responsesReasoning: _opaque, ...plain } = message;
-      plain.responsesOutputOrder = message.responsesOutputOrder.filter(item => item.kind !== 'reasoning');
+      plain.responsesOutputOrder = portableResponsesOutputOrder(message.responsesOutputOrder);
       return plain;
     }
     if (!message || !Object.hasOwn(message, 'responsesReasoning') || (isResponsesReasoning(message.responsesReasoning) &&
@@ -119,8 +126,8 @@ export function createOpenAICompatibleModelAdapter({ config = {}, fetchImpl = gl
           messages: transcript,
           ...(config.supportsTemperature === false ? {} : { temperature }),
           ...(resolvedTools ? { tools: resolvedTools, tool_choice: toolChoice } : {}),
-          ...(maxTokens ? { max_tokens: maxTokens } : {}),
-          ...(config.extra || {}),
+          ...(maxTokens ? { [publicOpenAI ? 'max_completion_tokens' : 'max_tokens']: maxTokens } : {}),
+          ...wireExtra,
           ...(streaming ? { stream: true } : {}),
         };
     if (mode === 'openai-responses') {
@@ -164,7 +171,8 @@ export function createOpenAICompatibleModelAdapter({ config = {}, fetchImpl = gl
     const callbackIdentity = { requestId, modelCall, provider: 'openai-compatible', providerName: identity.accountName, connectionId: identity.accountId };
     const timing = providerTiming({ identity, traceLogger, requestId, provider: 'openai-compatible', api: mode, model, modelCall, contextBudgetTokens: config.contextTokens ?? config.contextWindow, clock });
     const protectedReasoning = (toolContinuation?.preparedMessages || toolContinuation?.baseMessages || messages || [])
-      .flatMap(message => isResponsesReasoning(message?.responsesReasoning) ? message.responsesReasoning.items.map(item => item.encrypted_content) : []);
+      .flatMap(message => isResponsesReasoning(message?.responsesReasoning) ? message.responsesReasoning.items.map(item => item.encrypted_content) : [])
+      .filter(value => typeof value === 'string' && value.length > 0);
     return settleProviderDiagnostics(traceLogger, async (recordResult) => {
       const headers = {
         'content-type': 'application/json',
@@ -258,7 +266,7 @@ export function createOpenAICompatibleModelAdapter({ config = {}, fetchImpl = gl
       }) : null;
       // Keep each Responses output round together even without encrypted state;
       // separating prose from calls would lose their original item order.
-      const replayAssistant = opaqueAssistant || (ok && mode === 'openai-responses' && choice.toolCalls.length
+      const replayAssistant = opaqueAssistant || (ok && mode === 'openai-responses'
         ? { role: 'assistant', content: choice.text, tool_calls: choice.toolCalls.map(nativeToolCall) } : null);
       if (replayAssistant && mode === 'openai-responses' && choice.outputOrder?.length) {
         replayAssistant.responsesOutputOrder = choice.outputOrder.filter(item => item.kind !== 'reasoning' || reasoningEnabled);

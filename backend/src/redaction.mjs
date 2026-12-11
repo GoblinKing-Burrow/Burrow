@@ -4,7 +4,7 @@
 // structured field is known to be sensitive, or when an exact protected value is
 // supplied by the credential/tool boundary.
 const SECRET_BLOCK = /<secret(?:\s+[^>]*)?>[\s\S]*?<\/secret>/gi;
-const SENSITIVE_FIELD = /^(?:token|access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?key|secret|client[_-]?secret|password|passwd|credential|credentials|private[_-]?key|auth|authorization|encrypted_content)$/i;
+const SENSITIVE_FIELD = /^(?:token|access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?key|secret|client[_-]?secret|password|passwd|credential|credentials|private[_-]?key|auth|(?:proxy[_-]?)?authorization|encrypted_content)$/i;
 
 function isSensitiveField(key) {
   return SENSITIVE_FIELD.test(String(key || ''));
@@ -146,6 +146,14 @@ export function redactStructuredJsonText(value, options = {}) {
   try {
     return JSON.stringify(JSON.parse(source, (key, item) => {
       if (isSensitiveField(key)) return '[redacted]';
+      // Function arguments are often JSON encoded inside the outer JSON record.
+      if (key === 'arguments' && typeof item === 'string') {
+        try {
+          const normalized = JSON.stringify(JSON.parse(item));
+          const redacted = redactStructuredJsonText(normalized, options);
+          return redacted === normalized ? item : redacted;
+        } catch {}
+      }
       return typeof item === 'string' ? redactProtectedText(item, options.protectedValues || []) : item;
     }));
   }
