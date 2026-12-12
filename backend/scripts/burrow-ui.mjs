@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { createConversationSettingsRoutes } from './ui/conversation-settings-routes.mjs';
 import { effectiveAgentModelSelection } from '../src/agent-model-selection.mjs';
 import { commandText, contextMeterLines } from '../src/chat-command-presentation.mjs';
 import { createModConversationService } from '../src/mod-conversations.mjs';
@@ -169,6 +170,7 @@ import { createModRoute, discoverMods } from '../src/mod-runtime.mjs';
 import { inspectManagedSkills } from '../src/managed-skills.mjs';
 import { createModManagement } from '../src/mod-management.mjs';
 import { createModDistribution, createModManagementRoute } from '../src/mod-distribution.mjs';
+import { createReferencePager } from '../src/secret-reference-pages.mjs';
 import { listSecretReferences, resolveSecretReference } from '../src/secret-references.mjs';
 import { MAX_OVERVIEW_CHILD_CONTEXTS, normalizeOverviewBody, overviewSessionIds } from '../src/agent-overview.mjs';
 
@@ -846,6 +848,8 @@ async function authorizeRequest(req, res, url) {
   const runtime = await runtimeConfig();
   const auth = runtime.ui || {};
   const mode = auth.authMode || 'none';
+  const picker = url.pathname === '/api/mod-management/secret-reference-pages';
+  if (picker && mode === 'none') req.referenceScope = [mode];
   if (mode === 'none') { req.burrowVerifiedAuth = Object.freeze({ enabled: false, authenticated: false }); return true; }
   if (mode === 'trusted-proxy') {
     const address = remoteAddress(req);
@@ -861,6 +865,7 @@ async function authorizeRequest(req, res, url) {
       sendJson(res, 401, { ok: false, error: 'unauthorized', auth: { required: true, mode, reason: 'missing_proxy_user' } });
       return false;
     }
+    if (picker) req.referenceScope = [mode, user];
     req.burrowVerifiedAuth = Object.freeze({ enabled: true, authenticated: true });
     return true;
   }
@@ -873,6 +878,7 @@ async function authorizeRequest(req, res, url) {
     const session = verifyBasicSessionCookie(parseCookieHeader(req.headers.cookie || '')[BASIC_SESSION_COOKIE], auth);
     if (session) {
       setBasicSessionCookie(res, auth);
+      if (picker) req.referenceScope = [mode, auth.basic.username];
       req.burrowVerifiedAuth = Object.freeze({ enabled: true, authenticated: true });
       return true;
     }
@@ -891,6 +897,7 @@ async function authorizeRequest(req, res, url) {
       return false;
     }
     setBasicSessionCookie(res, auth);
+    if (picker) req.referenceScope = [mode, auth.basic.username];
     loginObservation?.('success');
     req.burrowVerifiedAuth = Object.freeze({ enabled: true, authenticated: true });
     return true;
@@ -915,6 +922,7 @@ async function authorizeRequest(req, res, url) {
       req.operationalFailureLogged = true;
       await logAuthFailure(serverLogger, { req, diagnostics });
     }
+    if (picker && session) req.referenceScope = [mode, auth.oidc.issuer, session.subject, session.authorizationRevision];
     if (session) { req.burrowVerifiedAuth = Object.freeze({ enabled: true, authenticated: true }); return true; }
     if (req.method === 'GET' && !url.pathname.startsWith('/api/')) {
       res.writeHead(302, { location: `/auth/oidc/login?returnTo=${encodeURIComponent(url.pathname + url.search)}` });
@@ -1655,11 +1663,12 @@ const { archiveSessions, archiveCalendar, archiveSessionDetail, archiveRuns, arc
 const archiveReadProcess = createArchiveReadProcess({ poolConfig: runtimePostgresConfig, rootDir: projectRoot, groupChannelRoot,
   onResult: (res, status, error) => observeHttpResult(res, status, error ? { ok: false, error } : { ok: true }),
 });
+const conversationSettingsRoute = createConversationSettingsRoutes({ stores: postgresApplication.stores, runtimeDataRoot, readJsonBody, sendJson });
 const sessionRoute = createSessionRoutes({ resolveArchiveAgentRuntime: archiveAgentContext.resolveAgentRuntime, rootDir: projectRoot, readJsonBody, sendJson, resolveAgentRuntime, runtimeAgentWorkspaceRoot, runtimeDataRoot, runtimeSessionRoot, runtimeConfig, activeConversationLimits, inspectSessionContext, inspectSessionContextStatus, activeChatRuns, searchSessionEvidence, searchBurrowSessionEvidence, agentsStore, agentRuntimeContext, archiveSessions, archiveCalendar, archiveSessionDetail, archiveRuns, archiveRunDetail, archiveDreams, archiveDreamDetail, archiveDreamGroups, archiveDreamGroupDetail, archiveWorkflowEvents, archiveWorkflowEventDetail, archiveContinuityCards, archiveContinuityCardDetail, listSessions, sessionDetail, sessionWriteHandoff, sessionContinuityScope, setSessionContinuityScope, clearSessionContinuityScope, sessionReadHandoff, sessionWriteHandoffCandidate, archiveSummaryForReset, archiveSummaryForSession, supersedeSessionRuns, beginSessionAdmissionsReset, finishSessionAdmissionsReset, latestAuthorityExplanationForSession, listAuthorityExplanationsForSession, conversationStore: postgresApplication.stores.conversations });
 const brainRoute = createBrainRoutes({ store: postgresApplication.stores.brains, metadata: metadataStore(), embeddings: postgresApplication.stores.brainEmbeddings, readJsonBody, sendJson });
 const generalSettingsRoute = createGeneralSettingsRoutes({ readJsonBody, sendJson, chatIdentities, saveChatIdentity, curatorSettings, saveCuratorSettings, tiddleSettings: async (agentId) => tiddleStatus({ agentId, stores: postgresApplication.stores, }), tiddleCards: async (query) => listTiddleCards({ ...query, stores: postgresApplication.stores, }), tiddleHistory: async (query) => tiddleHistory({ ...query, stores: postgresApplication.stores, }), uiAuthSettings, saveUiAuthSettings, uiPreferences: () => uiPreferences({ metadata: metadataStore() }), saveUiPreferences: body => saveUiPreferences(body, { metadata: metadataStore() }), browserTabSettings: () => browserTabSettings({ metadata: metadataStore() }), saveBrowserTabSettings: body => saveBrowserTabSettings(body, { metadata: metadataStore() }), otelSettings: () => otelSettings({ store: postgresApplication.stores.opentelemetry, metadata: metadataStore(), runtimeStatus: otelRuntime.status }), saveOtelSettings: async body => { let result = await saveOtelSettings(body, { store: postgresApplication.stores.opentelemetry, metadata: metadataStore(), runtimeStatus: otelRuntime.status }); if (result.ok) { try { const config = await readOtelRuntimeConfig({ store: postgresApplication.stores.opentelemetry, metadata: metadataStore() }); await withProviderErrorScope(otelDiagnosticSecrets(config), async () => { await otelRuntime.apply(config); await applyOtelConfigurationToNodeGoblins(); }); } catch (error) { serverLogger.event('otel_configuration_apply_failed', { error }); return { ok: false, status: 500, error: 'opentelemetry_configuration_apply_failed', message: classifyModelFailure(error).message }; } result = await otelSettings({ store: postgresApplication.stores.opentelemetry, metadata: metadataStore(), runtimeStatus: otelRuntime.status }); } return result; }, executionBoundarySettings, saveExecutionBoundarySettings, retentionPolicySettings, saveRetentionPolicySettings, retentionCleanup });
 const observabilityRoute = createObservabilityRoutes({ providerPoolMetrics: () => postgresApplication.stores.models.providerPoolMetrics.summary(), readJsonBody, sendJson, validateBoundaryBody, runtimeStatus, runtimeMetrics, anthropicOauthUsage, anthropicResetInventory, activateAnthropicFullReset, openaiOauthUsage, openaiResetCredits, consumeOpenaiResetCredit, currentActiveChatRunSummaries, selectedAgentRuntime, resolveAgentRuntime, listWorkspaceFiles, readWorkspaceFile, writeWorkspaceFile, listTraces, runtimeConfig, traceRootForRun, readProviderRequestHistory, resolveAgentContext, conversationStore: postgresApplication.stores.conversations, summarizeTrace, authorityExplanationFromTraceSummary, projectRoot });
-const scheduledChannelRoute = createScheduledChannelRoutes({ readJsonBody, sendJson, validateBoundaryBody, withScheduledJobs, scheduler, listGroupChannels, createGroupChannel, readGroupChannelTurns, groupChannelRuns, startGroupChannelMessage, cancelGroupChannelRun, runtimeDataRoot, conversationStore: postgresApplication.stores.conversations });
+const scheduledChannelRoute = createScheduledChannelRoutes({ groupChatService, readJsonBody, sendJson, validateBoundaryBody, withScheduledJobs, scheduler, listGroupChannels, createGroupChannel, readGroupChannelTurns, groupChannelRuns, startGroupChannelMessage, cancelGroupChannelRun, runtimeDataRoot, conversationStore: postgresApplication.stores.conversations });
 const authRoute = createAuthRoutes({ serverLogger, runtimeConfig, oidcLoginUrl, setOidcStateCookie, completeOidcCallback, sendOidcSessionCookie, clearOidcCookies, oidcCookieClearHeader, oidcSessionFromRequest, sendJson });
 const reportingRoute = createReportingRoutes({ reporting: createPostgresReporting(postgresApplication.pool), sendJson, authorizeRequest, bearerToken, serverLogger });
 const chatRoute = createChatRoutes({ handleChat, readJsonBody, sendJson, selectedAgentRuntime, cancelChatRun, steerChatRun, listChatSteering, chatInputs });
@@ -1727,7 +1736,13 @@ const runtimeDiagnostics = Object.freeze({
       return operation === 'trace' ? { ok: true, trace } : { ok: true, runId, authority: authorityExplanationFromTraceSummary(trace) };
     }
     if (operation === 'run-proofs') { const runtime = await agentRuntime(input.agentId); const query = new URLSearchParams({ agentId: runtime.agentId, limit: String(input.limit || 100) }); if (input.sessionId) query.set('sessionId', input.sessionId); if (input.cursor) query.set('cursor', input.cursor); return archiveReadProcess.request('/api/archive/runs?' + query); }
-    if (operation === 'run-proof') { const runtime = await agentRuntime(input.agentId); return archiveReadProcess.request('/api/archive/runs/' + encodeURIComponent(String(input.runId || '')) + '?agentId=' + encodeURIComponent(runtime.agentId)); }
+    if (operation === 'run-proof') {
+      const runtime = await agentRuntime(input.agentId);
+      const query = new URLSearchParams({ agentId: runtime.agentId });
+      if (input.sessionId) query.set('sessionId', input.sessionId);
+      if (input.cursor != null) query.set('cursor', input.cursor);
+      return archiveReadProcess.request('/api/archive/runs/' + encodeURIComponent(String(input.runId || '')) + '?' + query);
+    }
     if (operation === 'session-context' || operation === 'context-status') {
       const runtime = await agentRuntime(input.agentId); const config = await runtimeConfig(runtime.agentId); const sid = sessionId();
       const limits = activeConversationLimits({ modelConfig: config.modelConfig, contextConfig: config.contextConfig });
@@ -1793,6 +1808,7 @@ await coreModManagement.ready;
 const modAuthorityRoute = createModAuthorityRoute({ authority: modAuthority, getMods: () => modLifecycle.getMods(), readJsonBody, sendJson });
 const modManagementDistribution = {
   ...modDistribution,
+  referencePage: createReferencePager(() => modLifecycle.getMods()),
   listSecretReferences: scheme => listSecretReferences(modLifecycle.getMods(), { scheme }),
   async list() {
     const result = await modDistribution.list();
@@ -1934,7 +1950,7 @@ async function handleRequest(req, res) {
       } finally { await store.close?.(); }
     }
     if (await modAuthorityRoute({ req, res, url })) return;
-    if (await modManagementRoute({ req, res, url })) return;
+    if (await modManagementRoute({ req, res, url, internal })) return;
     if (await modRoute({ req, res, url })) return;
     if (await exportRoute({ req, res, url })) return;
     if (req.method === 'GET' && url.pathname === '/api/openapi.json') {
@@ -2000,6 +2016,7 @@ async function handleRequest(req, res) {
     if (await agentReferenceImageRoute({ req, res, url })) return;
     if (await agentRoute({ req, res, url })) return;
     if (await archiveReadProcess.route({ req, res, url })) return;
+    if (await conversationSettingsRoute({ req, res, url, internal })) return;
     if (await sessionRoute({ req, res, url })) return;
     if (await brainRoute({ req, res, url })) return;
     if (await generalSettingsRoute({ req, res, url })) return;

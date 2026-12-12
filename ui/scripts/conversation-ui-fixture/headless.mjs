@@ -1,0 +1,296 @@
+// Own Chromium profile; the fixture intercepts Core requests before rendering App.
+import { spawn } from 'node:child_process';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+const profile = await mkdtemp(join(homedir(), 'ui-owned-chromium-'));
+let browser;
+try {
+  const port = Number(process.argv[2] ?? 5186);
+  const base = `http://127.0.0.1:${port}/scripts/conversation-ui-fixture/`;
+  browser = spawn(
+    'chromium',
+    [
+      '--headless',
+      '--no-sandbox',
+      '--disable-background-networking',
+      '--disable-component-update',
+      '--disable-sync',
+      '--no-first-run',
+      '--remote-debugging-pipe',
+      `--user-data-dir=${profile}`,
+    ],
+    { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] },
+  );
+  const exceptions = [],
+    network = [];
+  let id = 0,
+    buffer = '';
+  const pending = new Map();
+  browser.stdio[4].on('data', (chunk) => {
+    buffer += chunk;
+    let i;
+    while ((i = buffer.indexOf('\0')) >= 0) {
+      const text = buffer.slice(0, i);
+      buffer = buffer.slice(i + 1);
+      if (!text) continue;
+      const m = JSON.parse(text);
+      if (m.method === 'Runtime.exceptionThrown') exceptions.push(m.params);
+      if (m.method === 'Network.requestWillBeSent') network.push(m.params.request.url);
+      const p = pending.get(m.id);
+      if (p) {
+        pending.delete(m.id);
+        m.error ? p.reject(new Error(JSON.stringify(m.error))) : p.resolve(m.result);
+      }
+    }
+  });
+  const call = (method, params = {}, sessionId) =>
+    new Promise((resolve, reject) => {
+      const key = ++id;
+      const timer = setTimeout(() => {
+        pending.delete(key);
+        reject(new Error(`CDP timeout ${method}`));
+      }, 10000);
+      pending.set(key, {
+        resolve: (v) => {
+          clearTimeout(timer);
+          resolve(v);
+        },
+        reject: (e) => {
+          clearTimeout(timer);
+          reject(e);
+        },
+      });
+      browser.stdio[3].write(
+        JSON.stringify({ id: key, method, params, ...(sessionId ? { sessionId } : {}) }) + '\0',
+      );
+    });
+  const { targetId } = await call('Target.createTarget', { url: 'about:blank' });
+  const { sessionId } = await call('Target.attachToTarget', { targetId, flatten: true });
+  const c = (method, params) => call(method, params, sessionId);
+  await c('Page.enable');
+  await c('Runtime.enable');
+  await c('Network.enable');
+  const evaluate = async (expression) => {
+    const r = await c('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
+    if (r.exceptionDetails) throw new Error(JSON.stringify(r.exceptionDetails));
+    return r.result.value;
+  };
+  const sleep = (ms = 75) => new Promise((resolve) => setTimeout(resolve, ms));
+  const assert = (pass, message) => {
+    if (!pass) throw new Error(message);
+  };
+  const wait = async (predicate) => {
+    for (let i = 0; i < 100; i++) {
+      if (await evaluate(predicate)) return;
+      await sleep();
+    }
+    throw new Error(`Timed out: ${predicate}`);
+  };
+  const click = (selector) =>
+    evaluate(`document.querySelector(${JSON.stringify(selector)}).click()`);
+  const fill = (selector, value) =>
+    evaluate(`(() => {
+    const input = document.querySelector(${JSON.stringify(selector)});
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), 'value').set.call(input, ${JSON.stringify(value)});
+    input.dispatchEvent(new Event('input',{ bubbles: true }));
+    input.dispatchEvent(new Event('change',{ bubbles: true }));
+  })()`);
+  const screenshot = async (name) => {
+    const { data } = await c('Page.captureScreenshot', { format: 'jpeg', quality: 82 });
+    await writeFile(`/tmp/smatchet-conversation-${name}.jpg`, Buffer.from(data, 'base64'));
+  };
+  const gear = '.chat-settings-trigger';
+  const rail = '#conversation-settings-rail';
+  const close = `${rail} [aria-label="Close Chat Settings"]`;
+  const layout = () =>
+    evaluate(`(() => {
+    const chat = document.querySelector('.chat-messages');
+    const rails = [...document.querySelectorAll('.left-rail,.right-rail')].filter(el=>el.getClientRects().length);
+    return { scroll: chat.scrollTop, draft: document.querySelector('textarea').value, rails: rails.map(e => [e.className,e.getBoundingClientRect().width]), overflow: document.documentElement.scrollWidth > innerWidth };
+  })()`);
+  for (const [width, height, side, collapsed] of [
+    [1440, 960, 'right', true],
+    [1440, 960, 'right', false],
+    [1160, 850, 'left', true],
+    [1160, 850, 'left', false],
+  ]) {
+    await c('Emulation.setDeviceMetricsOverride', {
+      width,
+      height,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    await c('Page.navigate', {
+      url: `${base}?side=${side}&${side}=${collapsed ? 'collapsed' : 'expanded'}`,
+    });
+    await wait(
+      `document.querySelector('${gear}') && document.querySelectorAll('.chat-messages .message-bubble').length > 8`,
+    );
+    await fill('textarea', 'Unsent private draft');
+    await evaluate(`document.querySelector('.chat-messages').scrollTop = 170`);
+    await sleep();
+    const before = await layout();
+    await evaluate(`document.querySelector('${gear}').focus()`);
+    await click(gear);
+    await wait(
+      `document.querySelector('${rail}:not([hidden])') && !document.querySelector('#chat-model').disabled`,
+    );
+    const open = await layout();
+    assert(
+      open.rails.length === 2 &&
+        open.rails.some(([name]) => name.startsWith(side) && name.includes('chat-settings-rail')),
+      'settings took wrong rail',
+    );
+    const other = side === 'left' ? 'right' : 'left';
+    assert(
+      JSON.stringify(open.rails.find(([name]) => name.startsWith(other))) ===
+        JSON.stringify(before.rails.find(([name]) => name.startsWith(other))),
+      'other rail changed',
+    );
+    assert(open.draft === before.draft && !open.overflow, 'draft changed or layout overflows');
+    await click('#chat-settings-tab-room');
+    await wait(
+      "document.querySelector('#chat-session')?.getClientRects().length > 0 && !!document.querySelector('#chat-a2a-in-default')",
+    );
+    assert(
+      await evaluate("!document.querySelector('.group-chat-trigger')"),
+      'legacy header trigger remains',
+    );
+    await evaluate("document.querySelector('#chat-settings-tab-room').focus()");
+    await c('Input.dispatchKeyEvent', { type: 'keyDown', key: 'ArrowRight', code: 'ArrowRight' });
+    await wait(
+      "document.activeElement.id==='chat-settings-tab-group' && document.querySelector('#chat-settings-tab-group').ariaSelected==='true' && document.querySelectorAll('.group-room-actions').length===2",
+    );
+    assert(
+      await evaluate(
+        "!document.querySelector('[role=dialog]') && !!document.querySelector('textarea').getClientRects().length",
+      ),
+      'group directory obstructs private chat',
+    );
+    if (side === 'right' && collapsed) {
+      await screenshot('private-right-group');
+      await click('.group-panel-heading button');
+      await wait("document.activeElement.id==='new-group-name'");
+      await screenshot('private-right-group-create');
+      await fill('#new-group-name', 'New release sync');
+      await click('.group-participant:nth-child(1) input');
+      await click('.group-participant:nth-child(2) input');
+      await click('#create-group-room [type=submit]');
+      await wait(
+        "document.querySelector('.group-heading h1')?.textContent==='New release sync' && document.querySelector('[aria-current=true] strong')?.textContent==='New release sync'",
+      );
+      await fill('[aria-label="Add participant"]', 'quill');
+      await click('.group-add-participant button');
+      await wait(
+        `!!document.querySelector('.group-members [aria-label="Settings for Quill"]') && document.querySelector('[aria-current=true] small')?.textContent==='3 members'`,
+      );
+      assert(
+        await evaluate(
+          "conversationFixtureEvidence.some(r=>r.method==='POST' && r.path==='/api/group-channels/room-created/participants' && r.body.participantAgentIds.join()==='quill')",
+        ),
+        'wrong add scope',
+      );
+      await click('[aria-label="Delete New release sync"]');
+      await click('.group-room-confirm .secondary');
+      assert(
+        await evaluate("!conversationFixtureEvidence.some(r=>r.method==='DELETE')"),
+        'cancel deleted the room',
+      );
+      await click('[aria-label="Delete New release sync"]');
+      await click('.group-room-confirm .danger');
+      await wait(
+        `document.querySelector('textarea')?.value==='Unsent private draft' && !document.querySelector('[aria-label="Delete New release sync"]')`,
+      );
+      assert(
+        await evaluate(
+          "conversationFixtureEvidence.some(r=>r.method==='DELETE' && r.path==='/api/group-channels/room-created')",
+        ),
+        'wrong deletion scope',
+      );
+    }
+    if (side === 'left' && collapsed) {
+      await click('.group-room-actions button:first-child');
+      await wait(
+        "document.querySelector('.group-heading h1')?.textContent==='Release planning' && document.querySelector('[aria-current=true] strong')?.textContent==='Release planning'",
+      );
+      await screenshot('group-left-directory');
+    }
+    await click('#chat-settings-tab-room');
+    if (side === 'right' && collapsed) await screenshot('private-right-room');
+    if (side === 'left' && collapsed) {
+      await wait(
+        "document.querySelector('.group-heading')?.textContent.includes('Release planning')",
+      );
+      await click('[aria-label="Settings for Hatchet"]');
+      await wait(
+        "document.querySelector('.chat-settings-field select').value === 'hatchet' && !document.querySelector('#chat-model').disabled",
+      );
+      await fill('#chat-model', 'gpt-5.2-mini');
+      await wait(
+        "document.querySelector('.chat-model-inheritance')?.textContent.includes('Conversation override')",
+      );
+      assert(
+        await evaluate(
+          "conversationFixtureEvidence.some(r => r.method==='PATCH' && r.path.includes('channelId=room-a') && r.body.models?.hatchet?.model==='gpt-5.2-mini')",
+        ),
+        'model scope incorrect',
+      );
+      await screenshot('group-left-agent');
+      await fill('textarea', '$project');
+      await wait(
+        "[...document.querySelectorAll('[role=option]')].some(e=>e.textContent.includes('Burrow'))",
+      );
+      await evaluate(
+        "[...document.querySelectorAll('[role=option]')].find(e=>e.textContent.includes('Burrow')).click()",
+      );
+      await wait(
+        "conversationFixtureEvidence.some(r => r.method==='PATCH' && r.path.includes('channelId=room-a') && r.body.projectId==='burrow')",
+      );
+      await fill('textarea', 'Unsent group draft');
+      await evaluate(
+        "[...document.querySelectorAll('.document-tab-select')].find(e=>e.textContent==='Design studio').click()",
+      );
+      await wait(
+        "document.querySelector('.group-heading')?.textContent.includes('Design studio') && document.querySelector('textarea')?.value==='' && document.querySelector('#chat-model').value==='gpt-5.2'",
+      );
+      await evaluate(
+        "[...document.querySelectorAll('.document-tab-select')].find(e=>e.textContent==='Release planning').click()",
+      );
+      await wait("document.querySelector('textarea')?.value==='Unsent group draft'");
+      await evaluate(
+        "[...document.querySelectorAll('.document-tab-select')].find(e=>e.textContent==='Chat').click()",
+      );
+      await wait("document.querySelector('textarea')?.value==='Unsent private draft'");
+    }
+    await click(close);
+    await wait(`document.querySelector('${rail}').hidden`);
+    const after = await layout();
+    assert(
+      JSON.stringify(after.rails) === JSON.stringify(before.rails) &&
+        before.draft === after.draft &&
+        !after.overflow,
+      'saved rail/draft not restored',
+    );
+    if (!collapsed)
+      assert(
+        Math.abs(before.scroll - after.scroll) < 4,
+        `scroll drift: ${before.scroll} -> ${after.scroll}`,
+      );
+    console.log(`${width}×${height} ${side} ${collapsed ? 'collapsed' : 'expanded'} verified`);
+  }
+  assert(!exceptions.length, 'Uncaught browser exception');
+  assert(
+    network.every((url) => url.startsWith('http://127.0.0.1:') || url.startsWith('data:')),
+    'Fixture contacted an external origin',
+  );
+} finally {
+  if (browser) {
+    browser.stdio[3].end();
+    const closed = new Promise((resolve) => browser.once('exit', resolve));
+    const killer = setTimeout(() => browser.kill('SIGKILL'), 4000);
+    await closed;
+    clearTimeout(killer);
+  }
+  await rm(profile, { recursive: true, force: true });
+}

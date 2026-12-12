@@ -282,7 +282,9 @@ export async function loadMods({ runtimeRoot, logger = console, executionProvide
         host = startModHost({
           mod: { ...mod, systemCapabilities: effectiveCapabilities }, store, logger, deferRuntimeLogging: true, systemCapability, modAuthority, capabilities: resolveAgentRuntime ? createModCapabilities({ resolveAgentRuntime, resolveAgentWorkspaceRoot, groupChannelRoot, fetchImpl: capabilityFetch, ownerModId: mod.id, scheduledJobScheduler, externalTurnDispatcher, generationDispatcher, conversationService, minionDispatcher, stores, modStore: store, runtimeDiagnostics, activeAgentRuns, groupChannelRuns, pendingHttpRuns, modAuthority, modContinuity,
             isContinuityAvailable: () => continuityPublished && mod.status === 'loaded' && host?.isAvailable(),
-            modManagement: effectiveCapabilities.includes('mod-management-v1') ? modManagement : null, coreApi: effectiveCapabilities.includes('core-api-v1') ? coreApi : null }) : null, capabilityTimeoutMs, modelCapabilityTimeoutMs, activationTimeoutMs, routeTimeoutMs, cleanupTimeoutMs, systemProcessWatchdogGraceMs,
+            modManagement: effectiveCapabilities.includes('mod-management-v1') ? modManagement : null, coreApi: effectiveCapabilities.includes('core-api-v1') ? coreApi : null,
+            // Shared-context pin reads use the same Task Board store lifecycle.
+            taskBoardReader: typeof stores?.tasks?.getTask === 'function' ? taskId => stores.tasks.getTask(taskId) : null }) : null, capabilityTimeoutMs, modelCapabilityTimeoutMs, activationTimeoutMs, routeTimeoutMs, cleanupTimeoutMs, systemProcessWatchdogGraceMs,
           onSystemControllerReady(controllerProxy) {
             if (!systemCapability || !executionProviders) return;
             unregisterController = executionProviders.register(mod.id, controllerProxy, { replace: providerPublicationPending });
@@ -312,6 +314,7 @@ export async function loadMods({ runtimeRoot, logger = console, executionProvide
         mod.agentDeletedSupported = activation.agentDeletedSupported === true;
         mod.sharedContextSupported = activation.sharedContextSupported;
         mod.diagnosticsSupported = activation.diagnosticsSupported;
+        mod.secretReferencePageSchemes = activation.secretReferencePageSchemes || [];
         mod.secretReferenceSchemes = activation.secretReferenceSchemes || [];
         if (!Array.isArray(activation.tools)) throw new Error(`mod_tool_description_invalid:${mod.id}`);
         const names = new Set();
