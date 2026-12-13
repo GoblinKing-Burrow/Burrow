@@ -30,6 +30,7 @@ export function useChatSession(selectedAgentId: string) {
     loadSession,
     navigationReads,
     loadNavigationSession,
+    loadRecoverySession,
     pendingTurnsRef,
     conversationCacheRef,
     reconcileSnapshot,
@@ -116,6 +117,9 @@ export function useChatSession(selectedAgentId: string) {
     selectedChatRef.current = { agentId: selectedAgentId, sessionId };
   }, [selectedAgentId, sessionId]);
 
+  const isChildSession = childSessionsRef.current.has(
+    conversationCacheKey(selectedAgentId, sessionId),
+  );
   const {
     a2aActivities,
     runtimeRun,
@@ -124,17 +128,19 @@ export function useChatSession(selectedAgentId: string) {
     clearActivity,
     cancelRuntimeRun,
     retireRuntimeRun,
+    observeChatInputs,
   } = useChatRecovery({
     agentId: selectedAgentId,
     sessionId,
     enabled: !isNewSession,
-    isChildSession: childSessionsRef.current.has(conversationCacheKey(selectedAgentId, sessionId)),
+    isChildSession,
     onError: setChatError,
-    onRefresh: async ({ current, generation, recoveredProgress }) => {
+    onRefresh: async ({ current, generation, signal, recoveredProgress }) => {
       const cacheKey = conversationCacheKey(selectedAgentId, sessionId);
       const cachedTurns = conversationCacheRef.current[cacheKey];
-      const session = await loadSession(selectedAgentId, sessionId);
+      const session = await loadRecoverySession(selectedAgentId, sessionId, signal);
       if (
+        !session ||
         !current() ||
         conversationCacheGeneration !== generation ||
         conversationCacheRef.current[cacheKey] !== cachedTurns
@@ -487,6 +493,7 @@ export function useChatSession(selectedAgentId: string) {
     leaveNewSessionForMessage,
     sessions,
     sessionId,
+    isChildSession,
     turns,
     chatError,
     reportError,
@@ -512,5 +519,6 @@ export function useChatSession(selectedAgentId: string) {
     backgroundActivities,
     cancelRuntimeRun,
     retireRuntimeRun,
+    observeChatInputs,
   };
 }

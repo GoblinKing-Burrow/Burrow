@@ -87,10 +87,11 @@ async function executeChatToolCalls({ model, workspaceRoot = null, rootDir = nul
   const proposal = proposalFromNativeToolCalls(toolCalls, model?.choice?.text ?? '', executionContext);
   // A wait is a suspension boundary. Do not execute side-by-side actions
   // before yielding; return paired errors so the model can retry the wait alone.
-  if (toolCalls.length > 1 && toolCalls.some(call => call.name === 'mod_wait')) {
+  const suspension = toolCalls.find(call => ['operator_decision_wait','mod_wait'].includes(call.name));
+  if (toolCalls.length > 1 && suspension) {
     return { proposal, proposalReview: { ok: false, reviews: [] },
       proposalExecution: { executed: 0, skipped: [], toolResults: [] }, toolCalls,
-      callResults: toolCalls.map(call => ({ tool: call.name, callId: call.id, ok: false, error: 'mod_wait_must_be_called_alone' })) };
+      callResults: toolCalls.map(call => ({ tool: call.name, callId: call.id, ok: false, error: `${suspension.name}_must_be_called_alone` })) };
   }
   const proposalReview = (await reviewProposalActions({ actions: proposal?.actions ?? [], workspaceRoot, executionContext, signal: abortSignal || executionContext?.abortSignal }));
   const proposalExecution = proposal
@@ -259,6 +260,7 @@ export async function runPlainModelTurn({
   modelConfig = null,
   contextThreshold = null,
   modelAdapter = null,
+  persistentTurn = null,
   traceLogger = null,
   workspaceRoot = null,
   rootDir = null,
@@ -346,7 +348,7 @@ export async function runPlainModelTurn({
     // Fail at the conversational admission boundary, before constructing an
     // empty provider adapter. No-call/modelAdapter test paths remain valid.
     if (!modelAdapter && !modelConfig) throw Object.assign(new Error('No conversational model is available. Select a model connection and model for this agent.'), { code: 'model_selection_required' });
-    const adapter = recoveryAdapter = createModelRequestRecovery(modelAdapter || createModelAdapter({ config: modelConfig }), {
+    const adapter = recoveryAdapter = createModelRequestRecovery(modelAdapter || createModelAdapter({ config: persistentTurn ? {...modelConfig,persistentTurn} : modelConfig }), {
       ...modelRecoveryOptions,
       protectedValues: providerErrorSecrets(modelConfig || {}),
       beforeAttempt: beforeModelAttempt,
@@ -574,7 +576,7 @@ export async function runPlainModelTurn({
       }
       // A successful wait is a yield, not an intermediate operator update.
       // A newly admitted steer still receives the real tool results and answer.
-      const waitBatch = !skipped.length && rawToolResults.length > 0 && rawToolResults.every(result => ['workflow_wait', 'mod_wait'].includes(result.tool) && result.ok);
+      const waitBatch = !skipped.length && rawToolResults.length > 0 && rawToolResults.every(result => ['workflow_wait', 'mod_wait', 'operator_decision_wait'].includes(result.tool) && result.ok);
       const waitingSteering = waitBatch ? await steeringMessages(true) : null;
       if (waitBatch && !waitingSteering.length) {
         finishedByWorkflowWait = true;

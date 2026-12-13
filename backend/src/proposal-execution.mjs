@@ -1,5 +1,6 @@
 import { redactText } from './redaction.mjs';
 import { selectOperationExecutionContext } from './operation-execution-context.mjs';
+import { executeOperatorDecisionTool, OPERATOR_DECISION_TOOLS } from './operator-decision-tools.mjs';
 import { executeWorkflowFollowThroughTool, WORKFLOW_FOLLOW_THROUGH_TOOLS } from './workflow-follow-through-tools.mjs';
 import { executeTaskWorkflowWaitTool } from './task-workflow-wait-tools.mjs';
 import { createCompletionEventSettings } from './completion-event-settings.mjs';
@@ -245,6 +246,8 @@ export async function executeReviewedProposalActions({ conversationStore = null,
           ? await (executionContext?.stores?.referenceImages?.viewShared
             ? executionContext.stores.referenceImages.viewShared(attachmentId)
             : executionContext?.stores?.referenceImages?.view(agentId || executionContext?.agentId, attachmentId))
+          : executionContext?.groupAttachments
+          ? await executionContext.groupAttachments.read(attachmentId)
           : await readAttachmentArtifact({ agentWorkspaceRoot, artifactPath: attachmentId, loadLegacyMetadata });
         result = forgeReference && !forgeReference.ok
           ? { tool: 'attachment_view', ok: false, attachmentId, error: forgeReference.error }
@@ -296,7 +299,7 @@ export async function executeReviewedProposalActions({ conversationStore = null,
           : action.tool === 'forge_move_gallery_image' ? { jobId: action.jobId, artifactId: action.artifactId, folderId: action.galleryFolderId }
           : action.tool === 'forge_inspect_job' ? { jobId: action.jobId }
           : action.tool === 'forge_attach_artifact' ? { jobId: action.jobId, artifactId: action.artifactId } : {};
-        result = await executeForgeTool(action.tool, args, { agentId, sessionId: sessionId || executionContext?.sessionId, conversationId: resolvedConversationId, runId: executionContext?.parentRunId || traceLogger?.runId || null, signal: abortSignal });
+        result = await executeForgeTool(action.tool, args, { groupAttachments: executionContext?.groupAttachments, agentId, sessionId: sessionId || executionContext?.sessionId, conversationId: resolvedConversationId, runId: executionContext?.parentRunId || traceLogger?.runId || null, signal: abortSignal });
       } catch (error) { result = forgeFailure(error); }
       toolResults.push({ tool: action.tool, ...result });
       continue;
@@ -340,7 +343,7 @@ export async function executeReviewedProposalActions({ conversationStore = null,
     }
 
     if (action.tool === 'session_search') {
-      const started = await traceLogger?.toolStart?.({ tool: 'session_search', query: action.query, scope: action.sessionScope });
+      const started = await traceLogger?.toolStart?.({ tool: 'session_search', toolCallId: action.toolCallId || null, query: action.query, scope: action.sessionScope });
       let result;
       try { result = await searchAgentSessionEvidence({
         conversationStore: conversationStore || executionContext?.conversationStore || executionContext?.stores?.conversations,
@@ -357,12 +360,22 @@ export async function executeReviewedProposalActions({ conversationStore = null,
         sourceSessionId: action.sourceSessionId, neighborCount: action.neighborCount,
         signal: abortSignal, deadline: executionContext?.deadline,
       }); } catch(error) {
-        if(error.code !== 'session_recall_not_ready') throw error;
-        result={ok:false,tool:'session_search',error:error.code,readiness:error.readiness,retryable:true,results:[],count:0};
+        abortSignal?.throwIfAborted();
+        const preparing = error?.code === 'session_recall_not_ready';
+        const timeout = error?.code === 'archive_query_timeout';
+        // A failed read is not a negative search result or a provider failure.
+        // Never put raw database exceptions into the model continuation.
+        result = { ok: false, tool: 'session_search', origin: 'tool',
+          error: preparing || timeout ? error.code : 'session_search_failed',
+          retryable: preparing || timeout, query: action.query, scope: action.sessionScope,
+          ...(preparing ? { readiness: error.readiness, results: [], count: 0 } : {}),
+          ...(timeout ? { summary: 'Search timed out. Narrow the query or date range before retrying.' } : {}),
+        };
       }
       toolResults.push(result);
       await (traceLogger?.toolEnd || traceLogger?.tool)?.({
-        tool: 'session_search',
+        tool: 'session_search', toolCallId: action.toolCallId || null,
+        ...(!result.ok ? { error: result.error, origin: result.origin, retryable: result.retryable } : {}),
         ...(started?.payload?.activityId ? { activityId: started.payload.activityId } : {}),
         ok: result.ok,
         query: result.query,
@@ -419,6 +432,14 @@ export async function executeReviewedProposalActions({ conversationStore = null,
       continue;
     }
 
+    if (OPERATOR_DECISION_TOOLS.includes(action.tool)) {
+      const started = await traceLogger?.toolStart?.({ tool: action.tool, toolCallId: action.toolCallId || null });
+      const result = await executeOperatorDecisionTool({tool:action.tool,args:action.decisionArguments,agentId,context:executionContext});
+      toolResults.push(result);
+      await (traceLogger?.toolEnd || traceLogger?.tool)?.({tool:action.tool,toolCallId:action.toolCallId || null,
+        activityId:started?.payload?.activityId,ok:result.ok,decisionId:result.decision?.id,error:result.error || null});
+      continue;
+    }
     if (WORKFLOW_FOLLOW_THROUGH_TOOLS.includes(action.tool)) {
       const started = await traceLogger?.toolStart?.({ tool: action.tool, toolCallId: action.toolCallId || null });
       const settings = executionContext?.stores?.completionEventSettings;
@@ -537,7 +558,7 @@ export async function executeReviewedProposalActions({ conversationStore = null,
         // Resolve only after toolStart's observer opens the sender's tool span.
         // This is internal transport context, never authority from action/content.
         const parentTraceContext = executionContext?.telemetry?.traceContextForTool?.(traceLogger?.runId || executionContext?.parentRunId, started?.payload?.activityId || action.toolCallId) || executionContext?.traceContext || null;
-        result = await sendAgentMessage({ conversationStore: conversationStore || executionContext?.conversationStore || executionContext?.stores?.conversations, senderRuntime: agentRuntime || executionContext?.agentRuntime, resolveRecipientRuntime: resolveAgentRuntime || executionContext?.resolveAgentRuntime, runRecipientReply: runAgentReply || executionContext?.runAgentReply, recipientAgentId: action.recipientAgentId, targetSessionId: action.targetSessionId, replyTo: executionContext?.agentMessageReplyTo, content: action.content, messageMode: action.messageMode || 'request_reply', runId: traceLogger?.runId || null, sourceSessionId: sessionId || executionContext?.sessionId, parentTraceContext, abortSignal, onAddressedParticipant: executionContext?.sharedContextContinuation?.addressed, groupChannelContext: executionContext?.groupChannelContext, groupSessionRoot: executionContext?.stores?.scheduledJobs?.rootDir });
+        result = await sendAgentMessage({ conversationStore: conversationStore || executionContext?.conversationStore || executionContext?.stores?.conversations, senderRuntime: agentRuntime || executionContext?.agentRuntime, resolveRecipientRuntime: resolveAgentRuntime || executionContext?.resolveAgentRuntime, runRecipientReply: runAgentReply || executionContext?.runAgentReply, recipientAgentId: action.recipientAgentId, targetSessionId: action.targetSessionId, replyTo: executionContext?.agentMessageReplyTo, citationEntryIds: action.citationEntryIds, content: action.content, messageMode: action.messageMode || 'request_reply', runId: traceLogger?.runId || null, sourceSessionId: sessionId || executionContext?.sessionId, parentTraceContext, abortSignal, onAddressedParticipant: executionContext?.sharedContextContinuation?.addressed, groupChannelContext: executionContext?.groupChannelContext, groupSessionRoot: executionContext?.stores?.scheduledJobs?.rootDir });
       } catch (error) {
         result = { tool: 'agent_send_message', ok: false, recipientAgentId: action.recipientAgentId || null, targetSessionId: action.targetSessionId || null, error: error?.message || String(error), autoExecuted: false };
       }

@@ -112,7 +112,7 @@ function providerResponseModel(value) {
   return configuredProviderId(value, 256);
 }
 
-function contextUsageCallback(requestUsage, usage, { stage, requestId, modelCall = null, provider,
+function contextUsageCallback(requestUsage, usage, { stage, requestId, modelCall = null, provider, contextTokens, contextWindow, outputReservedTokens,
   providerName = null, connectionId = null, responseModel = null, responseId = null,
   responseStatus = null, responseOk = null } = {}) {
   return {
@@ -120,6 +120,7 @@ function contextUsageCallback(requestUsage, usage, { stage, requestId, modelCall
     stage,
     requestId,
     modelCall: modelCall === null || modelCall === undefined ? null : modelCall,
+    capacityTokens: contextTokens, contextTokens, contextWindow, outputReservedTokens,
     requestEstimatedTokens: requestUsage.estimatedTokens,
     provider: configuredProviderId(provider),
     providerName: configuredProviderName(providerName),
@@ -246,6 +247,7 @@ function nativeToolReceipt(result = {}) {
   // Explicit recall is evidence, not a three-field status stub. Preserve the
   // selected results through the native protocol so preparation can apply the
   // real provider budget with coverage metadata if it must compact them.
+  if (result?.tool === 'session_search' && result.ok === false && result.origin === 'tool') receipt.origin = 'tool';
   if (result?.tool === 'session_search' && Array.isArray(result.results)) {
     receipt.scope = typeof result.scope === 'string' ? result.scope : null;
     receipt.searchedSessionCount = Number.isFinite(result.searchedSessionCount) ? result.searchedSessionCount : null;
@@ -341,6 +343,11 @@ function nativeToolReceipt(result = {}) {
     tasks_wait_for_workflow: ['wait'],
     workflow_wait: ['wait'],
     mod_wait: ['wait'],
+    operator_decision_wait: ['wait'],
+    operator_decision_register: ['wait'],
+    operator_decision_request: ['decision'],
+    operator_decision_read: ['decision'],
+    operator_decisions_list: ['decisions','pendingCount','nextCursor'],
     workflow_wait_status: ['wait'],
     workflow_wait_cancel: ['wait'],
     tasks_list_workflow_waits: ['waits', 'hasMore', 'nextCursor'],
@@ -466,7 +473,8 @@ function chatToolContinuationMessages({ baseMessages = [], toolCalls = [], toolR
   const round = nativeToolRound({ toolCalls, toolResults });
   const pending = baseMessages.at(-1);
   // Responses may return a pending assistant with encrypted reasoning around
-  // its calls. Attach the outputs to that assistant rather than replaying the
+  // its calls, including ordered timing items scoped to the persistent run.
+  // Attach the outputs to that assistant rather than replaying the
   // same calls a second time. Other protocols keep their existing projection.
   if ((pending?.responsesReasoning || pending?.responsesOutputOrder) && pending.tool_calls?.length && round.length &&
       JSON.stringify(pending.tool_calls) === JSON.stringify(round[0].tool_calls)) {

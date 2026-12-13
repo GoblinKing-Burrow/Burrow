@@ -1,5 +1,5 @@
 import { isAgentEnabled } from '../../app/agentCatalog';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { api, jsonMutation } from '../../app/api';
@@ -14,6 +14,7 @@ import type {
   SessionTurn,
   ToolActivity,
 } from '../../app/api';
+import { isPersistentRun } from '../chat/persistentRun';
 import { ChatComposer } from '../chat/ChatComposer';
 import { ChatMessage, formatTime } from '../chat/ChatMessage';
 import { useTranscriptScroll } from '../chat/useTranscriptScroll';
@@ -695,6 +696,8 @@ export function GroupChannelsPage({
   function replyReference(turn: GroupTurn): ChatReplyReference {
     return { entryId: turn.id, authorLabel: turn.authorName, excerpt: turn.content.slice(0, 280) };
   }
+  const addParticipantInputId = useId();
+  const roomHeadingId = useId();
   if (!channel)
     return (
       <div className="group-page">
@@ -709,14 +712,22 @@ export function GroupChannelsPage({
   );
   const participantControls = (
     <div className="group-add-participant">
+      {participantControlsHost && (
+        <label className="group-add-label" htmlFor={addParticipantInputId}>
+          Add participant
+        </label>
+      )}
       <select
+        id={participantControlsHost ? addParticipantInputId : undefined}
         className="chat-compact-select"
-        aria-label="Add participant"
+        aria-label={participantControlsHost ? undefined : 'Add participant'}
         value={addId}
         disabled={adding || !eligibleParticipants.length}
         onChange={(event) => setAddId(event.target.value)}
       >
-        <option value="">Add participant…</option>
+        <option value="">
+          {participantControlsHost ? 'Choose a participant…' : 'Add participant…'}
+        </option>
         {eligibleParticipants.map((agent) => (
           <option key={agent.id} value={agent.resourceId ?? agent.id}>
             {agent.name}
@@ -743,10 +754,10 @@ export function GroupChannelsPage({
     <div className="group-page">
       {/* Membership and its refresh stay scoped to the mounted room. */}
       {participantControlsHost && createPortal(participantControls, participantControlsHost)}
-      <main className="group-transcript">
-        <header className="group-heading">
-          <h1>{channel.name}</h1>
-        </header>
+      <section className="group-transcript" aria-labelledby={roomHeadingId}>
+        <h1 id={roomHeadingId} className="sr-only">
+          {channel.name}
+        </h1>
         {[olderError, cancelError].filter(Boolean).map((message) => (
           <p className="group-error" role="alert" key={message}>
             {message}
@@ -878,6 +889,19 @@ export function GroupChannelsPage({
                 text={run.answerText}
                 activity={run.activity}
                 activityLive={activeRuns.includes(run)}
+                persistentActivity={
+                  activeRuns.includes(run) &&
+                  run.sessionId &&
+                  isPersistentRun(run.metadata.persistent)
+                    ? {
+                        runId: run.runId,
+                        sessionId: run.sessionId,
+                        agentId: run.agentId,
+                        persistent: run.metadata.persistent,
+                        cancelling: run.status === 'cancelling',
+                      }
+                    : undefined
+                }
                 progress={run.metadata.progress as RunProgress | undefined}
                 terminal={chatTerminalMetadata({ chatResultVersion: 2, ...run.metadata })}
                 followThroughMinions={projectBackgroundMinions(
@@ -1009,7 +1033,7 @@ export function GroupChannelsPage({
             placeholder="Message the group…"
           />
         </div>
-      </main>
+      </section>
     </div>
   );
 }

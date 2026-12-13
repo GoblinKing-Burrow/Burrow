@@ -12,23 +12,68 @@ store('rightCollapsed', config.get('right') === 'collapsed');
 store('rightRailLayout', 'single');
 store('rightSinglePanel', 'system');
 store('selectedAgentId', 'smatchet');
-store('groupChatTabs', [
-  { id: 'room-a', kind: 'group', channelId: 'room-a', label: 'Release planning' },
-  { id: 'room-b', kind: 'group', channelId: 'room-b', label: 'Design studio' },
-]);
-const agents = [
+const persistentFixture = config.has('persistent');
+const longNames = config.has('longNames');
+const agents: import('../../src/app/api').RuntimeAgent[] = [
   { id: 'smatchet', name: 'Smatchet', avatar: 'S', enabled: true },
   { id: 'hatchet', name: 'Hatchet', avatar: 'H', enabled: true },
-  { id: 'quill', name: 'Quill', avatar: 'Q', enabled: true },
+  {
+    id: 'quill',
+    name: longNames ? 'Quill of the International Release and Design Council' : 'Quill',
+    avatar: 'Q',
+    enabled: true,
+  },
 ];
 const roomNames: Record<string, string> = {
   'room-a': 'Release planning',
-  'room-b': 'Design studio',
+  'room-b': longNames
+    ? 'Design studio — international release readiness and accessibility review'
+    : 'Design studio',
 };
+store('groupChatTabs', [
+  { id: 'room-a', kind: 'group', channelId: 'room-a', label: 'Release planning' },
+  { id: 'room-b', kind: 'group', channelId: 'room-b', label: roomNames['room-b'] },
+]);
 const members: Record<string, string[]> = {
   'room-a': ['smatchet', 'hatchet'],
   'room-b': ['hatchet'],
 };
+if (config.has('residents')) {
+  const resident: (typeof agents)[number] = {
+    id: 'kerning',
+    name: 'Kerning',
+    avatar: 'K',
+    enabled: true,
+    modAgent: {
+      ownerModId: 'burrow-menagerie',
+      capabilities: { a2a: true },
+      visibility: { agents: false },
+    },
+  };
+  agents.push(resident);
+  members['room-a'].push('kerning');
+  members['room-b'].push('kerning');
+  Object.assign(window, {
+    setFixtureResidentA2A: (enabled: boolean) => {
+      resident.modAgent!.capabilities = enabled ? { a2a: true } : {};
+    },
+    removeFixtureResident: () => {
+      members['room-a'] = members['room-a'].filter((id) => id !== 'kerning');
+    },
+    restoreFixtureResident: () => {
+      members['room-a'].push('kerning');
+    },
+  });
+}
+if (config.has('groupLayout')) {
+  for (let i = 3; i <= 7; i++) {
+    roomNames[`fixture-room-${i}`] = `Planning room ${i}`;
+    members[`fixture-room-${i}`] = ['smatchet', 'hatchet'];
+  }
+  for (let i = 4; i <= 8; i++) {
+    agents.push({ id: `fixture-agent-${i}`, name: `Participant ${i}`, avatar: 'P', enabled: true });
+  }
+}
 const connections = [
   {
     id: 'primary',
@@ -37,7 +82,14 @@ const connections = [
     enabled: true,
     baseUrl: 'https://fixture.invalid/v1',
     apiType: 'openai-responses',
-    models: [{ id: 'gpt-5.2' }, { id: 'gpt-5.2-mini' }],
+    models: [
+      {
+        id: 'gpt-5.2',
+        reasoningEfforts: ['low', 'medium', 'high'],
+        persistentSupported: persistentFixture,
+      },
+      { id: 'gpt-5.2-mini' },
+    ],
   },
 ];
 const project = { id: 'burrow', name: 'Burrow', description: 'Runtime and interface development' };
@@ -62,13 +114,30 @@ const makeTurns = (count: number, start: number) =>
       ts: new Date(Date.now() - (42 - number) * 3_600_000).toISOString(),
     };
   });
+const fixtureRun = (runId: string, agentId: string, sessionId: string) => ({
+  runId,
+  agentId,
+  sessionId,
+  status: 'running',
+  phase: 'thinking',
+  latestUserMessage: 'Review the draft and the open questions before making a recommendation.',
+  answerText: '',
+  persistent: {
+    startedAt: new Date(Date.now() - 900_000).toISOString(),
+    deadline: new Date(Date.now() + 13_500_000).toISOString(),
+    hours: 4,
+    extensions: [] as number[],
+  },
+});
+const privateRun = fixtureRun('private-persistent', 'smatchet', 'notes');
+const groupRun = fixtureRun('group-persistent', 'hatchet', 'group-room-a');
 const group = (id: string, before = false) => ({
   id,
   name: roomNames[id],
   participantAgentIds: members[id],
-  turns: before ? makeTurns(16, 0) : makeTurns(20, 16),
+  turns: config.has('empty') ? [] : before ? makeTurns(16, 0) : makeTurns(20, 16),
   olderCursor: before ? null : 'older-fixture',
-  runs: [],
+  runs: persistentFixture && id === 'room-a' ? [groupRun] : [],
 });
 const evidence: Array<{ path: string; method: string; body: any }> = [];
 Object.assign(window, { conversationFixtureEvidence: evidence });
@@ -88,12 +157,14 @@ window.fetch = async (input, init) => {
         agent,
         identity: agent,
         sessionId: body?.sessions?.[agent.id] ?? 'default',
-        selection: {
-          connectionId: 'primary',
-          model: 'gpt-5.2',
-          reasoningEffort: 'medium',
-          temperature: 0.2,
-        },
+        selection: agent.modAgent
+          ? null
+          : {
+              connectionId: 'primary',
+              model: 'gpt-5.2',
+              reasoningEffort: 'medium',
+              temperature: 0.2,
+            },
         status: { agents: [] },
         contexts: {},
       })),
@@ -103,14 +174,52 @@ window.fetch = async (input, init) => {
   if (path === '/api/settings/model-connections') return json({ connections });
   if (path === '/api/sessions')
     return json({ sessions: [{ id: 'default' }, { id: 'notes', label: 'Planning notes' }] });
-  if (path.startsWith('/api/sessions/'))
+  if (path.startsWith('/api/sessions/')) {
+    const id = path.split('/')[3];
+    const turns =
+      persistentFixture && id === privateRun.sessionId
+        ? [
+            {
+              id: 'private-persistent-input',
+              type: 'message',
+              runId: privateRun.runId,
+              role: 'user',
+              content: privateRun.latestUserMessage,
+            },
+          ]
+        : config.has('empty')
+          ? []
+          : makeTurns(24, 6).map((turn) => ({ ...turn, type: 'message' }));
+    return json({ session: { id, turns } });
+  }
+  if (path === '/api/chat/runs/active')
     return json({
-      session: {
-        id: path.split('/')[3],
-        turns: makeTurns(24, 6).map((turn) => ({ ...turn, type: 'message' })),
-      },
+      runs:
+        persistentFixture &&
+        url.searchParams.get('agentId') === privateRun.agentId &&
+        url.searchParams.get('sessionId') === privateRun.sessionId
+          ? [privateRun]
+          : [],
+      subagents: [],
+      a2aActivities: [],
     });
-  if (path === '/api/chat/runs/active') return json({ runs: [], subagents: [], a2aActivities: [] });
+  if (persistentFixture && method === 'POST' && path.endsWith('/extend')) {
+    const run = [privateRun, groupRun].find(
+      (candidate) =>
+        path === `/api/chat/${candidate.runId}/extend` &&
+        body.agentId === candidate.agentId &&
+        body.sessionId === candidate.sessionId,
+    );
+    if (!run || !Number.isInteger(body.hours) || body.hours < 1 || body.hours > 24)
+      return json({ error: 'invalid_extension' }, { status: 400 });
+    run.persistent.deadline = new Date(
+      Date.parse(run.persistent.deadline) + body.hours * 3_600_000,
+    ).toISOString();
+    run.persistent.hours += body.hours;
+    run.persistent.extensions.push(body.hours);
+    return json({ persistent: run.persistent });
+  }
+  if (path === `/api/chat/${privateRun.runId}/steering`) return json({ ok: true, steering: [] });
   if (path === '/api/chat/inputs') return json({ generation: 1, inputs: [] });
   if (path === '/api/task-board/projects') return json({ projects: [project] });
   if (path === '/api/conversation-settings') {
@@ -144,6 +253,8 @@ window.fetch = async (input, init) => {
       delete members[id];
       return json({ ok: true, id });
     }
+    if (operation === 'events' && config.has('residents'))
+      return json({ error: 'fixture_uses_polling' }, { status: 503 });
     if (operation === 'events')
       return new Response(new ReadableStream(), {
         headers: { 'content-type': 'text/event-stream' },

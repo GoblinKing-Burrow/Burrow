@@ -1,3 +1,4 @@
+import { taskIdFromLocation } from './features/tasks/taskLinks';
 import {
   loadModSettingsContributions,
   modContributionsChangedEvent,
@@ -50,6 +51,7 @@ import { useChatRun } from './features/chat/useChatRun';
 import { useChatComposers } from './features/chat/useChatComposers';
 import { ChatComposerDialogs } from './features/chat/ChatComposerDialogs';
 import { AppStatusBar, DocumentTabs } from './app/AppChrome';
+import { OperatorDecisions } from './features/decisions/OperatorDecisions';
 
 import { useWorkspaceFiles } from './features/workspace/useWorkspaceFiles';
 import { useChatSession } from './features/chat/useChatSession';
@@ -109,7 +111,9 @@ function AppContent() {
     previewFirstRun ||
     setupStatus?.wizardStep === 'fresh' ||
     setupStatus?.wizardStep === 'incomplete';
-  const [page, setPage] = useState<Page>(() => (previewFirstRun ? 'settings' : 'chat'));
+  const [page, setPage] = useState<Page>(() =>
+    previewFirstRun ? 'settings' : taskIdFromLocation() ? 'tasks' : 'chat',
+  );
   const [settingsTab, setSettingsTab] = useState<SettingsTab>(() =>
     previewFirstRun ? 'agents' : 'general',
   );
@@ -141,7 +145,7 @@ function AppContent() {
     setPage('chat');
   };
   // Burrow is a single local runtime. Node Goblin integrations are explicit mod-owned APIs.
-  const { modPanels, modArchives, modsLoaded } = useModDiscovery();
+  const { modPanels, taskViews, modArchives, modsLoaded } = useModDiscovery();
   const [activeModId, setActiveModId] = useState<string | null>(null);
   const activeMod = modPanels.find((mod) => mod.modId === activeModId);
   useEffect(() => {
@@ -220,6 +224,7 @@ function AppContent() {
     leaveNewSessionForMessage,
     sessions,
     sessionId,
+    isChildSession,
     turns,
     chatError,
     reportError,
@@ -248,6 +253,7 @@ function AppContent() {
     backgroundActivities,
     cancelRuntimeRun,
     retireRuntimeRun,
+    observeChatInputs,
   } = useChatSession(selectedAgentId);
   const [isResettingSession, setIsResettingSession] = useState(false);
   const resettingSessionRef = useRef(false);
@@ -403,16 +409,18 @@ function AppContent() {
       ? (roomMembers?.ids ?? []).filter((id) =>
           agents.some(
             (agent) =>
-              (agent.resourceId ?? agent.id) === id && !agent.modAgent && isAgentEnabled(agent),
+              (agent.resourceId ?? agent.id) === id &&
+              isAgentEnabled(agent) &&
+              (!agent.modAgent || agent.modAgent.capabilities?.a2a === true),
           ),
         )
       : [];
-  const roomAgentId =
-    roomSelection &&
-    roomSelection.roomId === roomId &&
-    roomParticipants.includes(roomSelection.agentId)
-      ? roomSelection.agentId
-      : roomParticipants[0];
+  const requestedRoomAgentId =
+    roomSelection && roomSelection.roomId === roomId ? roomSelection.agentId : undefined;
+  // An explicit selection must never silently route a write to another member.
+  const roomAgentId = requestedRoomAgentId
+    ? roomParticipants.find((id) => id === requestedRoomAgentId)
+    : roomParticipants[0];
   const settingsAgentId = roomId ? roomAgentId : resourceAgentId;
   const baseSettingsAgent = roomId
     ? agents.find(({ id, resourceId }) => (resourceId ?? id) === settingsAgentId)
@@ -420,6 +428,10 @@ function AppContent() {
   const modelOverride = settingsAgentId ? settings.data?.models?.[settingsAgentId] : undefined;
   const settingsAgent =
     baseSettingsAgent && conversationAgent(baseSettingsAgent, modelOverride, savedProviders);
+  const allowPrivatePersistent = nativePrivate && !isChildSession;
+  const allowSettingsPersistent = roomId
+    ? Boolean(baseSettingsAgent && !baseSettingsAgent.modAgent)
+    : allowPrivatePersistent;
   const settingsOpen = inChat && openedSettings;
   const [participantControlsHost, setParticipantControlsHost] = useState<HTMLDivElement | null>(
     null,
@@ -452,10 +464,14 @@ function AppContent() {
     const next = { ...settingsAgent, ...patch };
     if (!next.modelConnectionId || !next.model) return false;
     const modelChanged = Boolean(patch.modelConnectionId || patch.model);
-    const supportsTemperature =
-      savedProviders
-        .find(({ id }) => id === next.modelConnectionId)
-        ?.connectionModels?.find(({ id }) => id === next.model)?.supportsTemperature !== false;
+    const catalogModel = savedProviders
+      .find(({ id }) => id === next.modelConnectionId)
+      ?.connectionModels?.find(({ id }) => id === next.model);
+    const supportsTemperature = catalogModel?.supportsTemperature !== false;
+    const persistent =
+      allowSettingsPersistent && !modelChanged && catalogModel?.persistentSupported === true
+        ? next.persistent
+        : undefined;
     const temperature =
       supportsTemperature && !modelChanged
         ? (patch.temperature ?? modelOverride?.temperature)
@@ -469,6 +485,7 @@ function AppContent() {
             effort: next.effort,
             ...(next.thinkingMode !== undefined ? { thinkingMode: next.thinkingMode } : {}),
             ...(temperature !== undefined ? { temperature } : {}),
+            ...(persistent ? { persistent } : {}),
           },
         },
       });
@@ -776,6 +793,11 @@ function AppContent() {
                 value={roomAgentId ?? ''}
                 onChange={(event) => setRoomSelection({ roomId, agentId: event.target.value })}
               >
+                {!roomAgentId && (
+                  <option value="" disabled>
+                    Choose a participant…
+                  </option>
+                )}
                 {roomParticipants.map((id) => (
                   <option key={id} value={id}>
                     {agents.find((agent) => (agent.resourceId ?? agent.id) === id)?.name ?? id}
@@ -789,6 +811,7 @@ function AppContent() {
               <ChatModelSelector
                 key={JSON.stringify([roomId, sessionId, settingsAgentId])}
                 section="agent"
+                allowPersistent={allowSettingsPersistent}
                 selected={settingsAgent}
                 savedProviders={savedProviders}
                 updateAgent={roomId || nativePrivate ? writeScopedModel : updateAgent}
@@ -856,7 +879,13 @@ function AppContent() {
               )}
             </>
           ) : (
-            <p>{roomId ? 'No participant selected.' : 'No agent selected.'}</p>
+            <p>
+              {roomId && requestedRoomAgentId
+                ? 'Participant settings are unavailable.'
+                : roomId
+                  ? 'No participant selected.'
+                  : 'No agent selected.'}
+            </p>
           )}
         </>
       }
@@ -936,6 +965,7 @@ function AppContent() {
               settings
             </button>
           </nav>
+          {!firstRun && <OperatorDecisions agents={agents} />}
         </header>
         {settingsNavigationVisible && (
           <div className="settings-navigation-card" ref={setSettingsNavigationTarget} />
@@ -961,7 +991,7 @@ function AppContent() {
       )}
       {chatSettingsSide === 'left' && chatSettingsRail}
       <section
-        className={`workspace ${page === 'tasks' || page === 'archive' || page === 'brains' ? 'tasks-workspace' : page === 'forge' ? 'forge-workspace' : page === 'settings' ? 'settings-workspace' : activeMod ? 'mod-workspace' : ''}`}
+        className={`workspace ${page === 'tasks' || page === 'archive' || page === 'brains' ? 'tasks-workspace' : page === 'forge' ? 'forge-workspace' : page === 'settings' ? 'settings-workspace' : activeMod ? 'mod-workspace' : page === 'chat' ? 'conversation-workspace' : ''}`}
       >
         <div className="workspace-watermark" aria-hidden="true">
           <img src="/burrow-logo.png" alt="" />
@@ -981,6 +1011,7 @@ function AppContent() {
           ) : page === 'tasks' ? (
             <Tasks
               agents={agents}
+              taskViews={taskViews}
               onDispatch={(targetSessionId, agentId) => {
                 const agent = agents.find((item) => (item.resourceId ?? item.id) === agentId);
                 if (!agent) {
@@ -1089,6 +1120,7 @@ function AppContent() {
                   activeProjectId={settings.data?.projectId}
                   onProjectChange={nativePrivate ? writeProject : undefined}
                   composerResetGeneration={composerResetGeneration}
+                  onChatInputs={observeChatInputs}
                   key={`${selectedAgentId}:${sessionId}`}
                   selected={
                     selected.subagents.find(
@@ -1121,6 +1153,11 @@ function AppContent() {
                       runtimeRun.steeringReady,
                   )}
                   activeRunId={displayedRun?.runId ?? ''}
+                  persistentActivity={
+                    allowPrivatePersistent && runtimeRun?.runId === displayedRun?.runId
+                      ? runtimeRun?.persistentActivity
+                      : undefined
+                  }
                   submittedMessage={activeRunForSelection?.submittedMessage}
                   activeToolActivity={
                     activeRunForSelection

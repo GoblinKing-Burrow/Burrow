@@ -1,3 +1,4 @@
+import { isPersistentRun, type PersistentActivity } from './persistentRun';
 import { mcpAppDescriptor } from './mcpApps';
 import { chatToolIdentity } from './chatToolIdentity';
 import { minionOutcome } from '../../app/minionOutcome';
@@ -51,6 +52,7 @@ export type RuntimeRunForSelection = {
   agentId: string;
   sessionId: string;
   steeringReady: boolean;
+  persistentActivity?: PersistentActivity;
   latestUserMessage: string;
   userMessageMetadata?: SessionTurn['metadata'];
   answerText?: string;
@@ -138,6 +140,17 @@ function runtimeRunForSelection(
     agentId: run.agentId,
     sessionId: run.sessionId,
     steeringReady: run.steeringReady === true,
+    ...(isPersistentRun(run.persistent)
+      ? {
+          persistentActivity: {
+            runId: run.runId,
+            agentId: run.agentId,
+            sessionId: run.sessionId,
+            persistent: run.persistent,
+            cancelling: run.status === 'cancelling',
+          },
+        }
+      : {}),
     answerText: typeof run.answerText === 'string' ? run.answerText : '',
     latestUserMessage: typeof run.latestUserMessage === 'string' ? run.latestUserMessage : '',
     stage: (run.progress ?? []).reduce<LiveStageProjection>(
@@ -444,13 +457,19 @@ export function projectChatActivity(
       !row.id ||
       row.agentId !== agentId ||
       row.sessionId !== sessionId ||
-      (row.kind !== 'mod' && row.kind !== 'github') ||
+      (row.kind !== 'mod' && row.kind !== 'github' && row.kind !== 'decision') ||
       (row.status !== 'waiting' && row.status !== 'running')
     )
       return [];
     const waiting = row.status === 'waiting';
     const subject =
-      row.kind === 'github' ? 'GitHub' : row.modId === 'burrow-auditor' ? 'Auditor' : 'mod result';
+      row.kind === 'decision'
+        ? 'operator decision'
+        : row.kind === 'github'
+          ? 'GitHub'
+          : row.modId === 'burrow-auditor'
+            ? 'Auditor'
+            : 'mod result';
     const recovery = waiting && row.kind === 'github' ? row.recovery : null;
     const hasRecoveryIssue = Boolean(recovery?.diagnostic || recovery?.unresolvedSince);
     const { tools, minions, workLabel } = backgroundWork(row);
@@ -461,7 +480,7 @@ export function projectChatActivity(
         waiting,
         sourceLabel: waiting
           ? undefined
-          : `${subject === 'mod result' ? 'Mod' : subject} follow-up`,
+          : `${subject === 'mod result' ? 'Mod' : row.kind === 'decision' ? 'Decision' : subject} follow-up`,
         minions,
         stageId: row.stageId,
         cancelTarget: waiting && row.cancelRunId ? { runId: row.cancelRunId, agentId } : undefined,

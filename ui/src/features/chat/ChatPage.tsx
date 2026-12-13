@@ -3,6 +3,7 @@ import {
   loadSwitchboardSessionLabels,
   type SwitchboardSessionLabel,
 } from './telegramSessionLabels';
+import type { PersistentActivity } from './persistentRun';
 import type { ChatLiveStage } from './chatLiveStage';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../../app/api';
@@ -21,7 +22,12 @@ import { ChatComposer, isComposerSlashCommand } from './ChatComposer';
 import type { ComposerInputHandle } from './ComposerInput';
 import { useLiveSteering } from './useLiveSteering';
 import { useChatInputs } from './useChatInputs';
-import { pendingChatInput, reconcileChatInputs, type BusyIntent } from './chatInputs';
+import {
+  pendingChatInput,
+  reconcileChatInputs,
+  type BusyIntent,
+  type ChatInput,
+} from './chatInputs';
 import { reconcileSteeringTurns } from './chatTurnReconciliation';
 export { ChatMessage } from './ChatTranscript';
 export { ChatComposer } from './ChatComposer';
@@ -57,6 +63,7 @@ export function Chat({
   liveProgress,
   liveAnswer,
   liveStage,
+  persistentActivity,
   a2aActivities,
   runtimeUserMessage,
   runtimeUserMessageMetadata,
@@ -66,6 +73,7 @@ export function Chat({
   resourceAgentId,
   sessionId,
   composerResetGeneration = 0,
+  onChatInputs,
   selectionBlocked = false,
   onChatSettings,
   chatSettingsOpen,
@@ -97,6 +105,7 @@ export function Chat({
   liveProgress: ProgressEntry[];
   liveAnswer: string;
   liveStage?: ChatLiveStage;
+  persistentActivity?: PersistentActivity;
   a2aActivities?: import('../../app/api').ActiveA2AActivity[];
   onLoadOlder?: () => Promise<void>;
   hasOlder?: boolean;
@@ -109,6 +118,7 @@ export function Chat({
   resourceAgentId?: string;
   sessionId?: string;
   composerResetGeneration?: number;
+  onChatInputs?: (inputs: ChatInput[]) => void;
   selectionBlocked?: boolean;
   onChatSettings?: () => void;
   chatSettingsOpen?: boolean;
@@ -223,6 +233,7 @@ export function Chat({
     sessionId ?? '',
     composerResetGeneration,
   );
+  useEffect(() => onChatInputs?.(inputs.inputs), [inputs.inputs, onChatInputs]);
   const transcriptTurns = useMemo(
     () => reconcileChatInputs(reconcileSteeringTurns(turns, steering.inputs), inputs.inputs),
     [turns, steering.inputs, inputs.inputs],
@@ -409,6 +420,7 @@ export function Chat({
         liveProgress={liveProgress}
         liveAnswer={liveAnswer}
         liveStage={liveStage}
+        persistentActivity={persistentActivity}
         a2aActivities={a2aActivities}
         runtimeUserMessage={runtimeUserMessage}
         runtimeUserMessageMetadata={runtimeUserMessageMetadata}

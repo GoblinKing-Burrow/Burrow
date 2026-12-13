@@ -448,6 +448,18 @@
   gap: 14px;
   align-content: start;
 }
+.task-editor-mod-fields,
+.task-editor-mod-fields [data-task-editor-mod] {
+  display: contents;
+}
+.task-editor-mod-recovery {
+  display: grid;
+  gap: 6px;
+  justify-items: start;
+}
+.task-editor-mod-recovery p {
+  margin: 0;
+}
 .task-metadata {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -820,4 +832,39 @@
 .task-activity .task-attach-button:disabled {
   opacity: 0.5;
   cursor: default;
+}
+
+.project-skill-options {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
+  gap: 8px 16px;
+}
+.project-skill-options label,
+.task-card-selection {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-wrap: anywhere;
+}
+.project-skill-options input,
+.task-card-selection input {
+  width: auto;
+  height: auto;
+  accent-color: var(--accent);
+}
+.task-card-selection {
+  margin: 0 14px 8px;
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+.task-card-badge {
+  display: inline-block;
+  margin: 0 14px 8px;
+  padding: 2px 8px;
+  border: 1px solid var(--accent-border);
+  border-radius: 999px;
+  color: var(--text);
+}
+.task-selection-host:has(> div:not(:empty)) {
+  margin-block: 8px;
 }

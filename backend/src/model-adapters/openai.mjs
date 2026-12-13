@@ -1,3 +1,5 @@
+import { requestWindow } from '../request-window.mjs';
+import { applyPersistent } from './persistent-responses.mjs';
 import { createHash } from 'node:crypto';
 import { providerIdentity, providerUsageValues } from './provider-responsiveness.mjs';
 import { invokeProviderFetch, providerTiming, settleProviderDiagnostics, providerDiagnostic, providerCallback } from './provider-fetch.mjs';
@@ -23,6 +25,7 @@ function orderChatGptRuntimeSupport(input) {
 export function createOpenAICompatibleModelAdapter({ config = {}, fetchImpl = globalThis.fetch, clock = () => new Date().toISOString(), idFactory = randomUUID } = {}) {
   if (!fetchImpl) throw new Error('fetch implementation is required');
   const mode = apiMode(config);
+  const turn = config.persistentTurn;
   const chatGptBackend = isChatGptBackendBaseUrl(config.baseUrl || config.apiBaseUrl || config.url);
   const codexBackend = isCodexBackendConfig(config);
   const url = mode === 'openai-responses' ? responsesUrl(config) : completionUrl(config);
@@ -106,7 +109,7 @@ export function createOpenAICompatibleModelAdapter({ config = {}, fetchImpl = gl
     // messages into non-inherited instructions. Replay preserves both rules and calls.
     const transcript = compatibleTranscript(providerContinuationMessages || resolvedMessages, estimate);
     const responseInput = mode === 'openai-responses'
-      ? ((!isToolContinuation && !messages?.length) ? String(prompt || '') : messagesToResponsesInput(transcript, prompt, reasoningOwner, estimate))
+      ? ((!isToolContinuation && !messages?.length) ? String(prompt || '') : messagesToResponsesInput(transcript, prompt, reasoningOwner, estimate, turn?.runId))
       : null;
     if (chatGptBackend && Array.isArray(responseInput)) orderChatGptRuntimeSupport(responseInput);
     const continuationMessages = isToolContinuation && mode !== 'openai-responses' ? transcript : null;
@@ -135,6 +138,7 @@ export function createOpenAICompatibleModelAdapter({ config = {}, fetchImpl = gl
       body.input = responseInput;
       if (nativeResponses && !configuredIncludes.includes(ENCRYPTED_INCLUDE)) body.include = [...configuredIncludes, ENCRYPTED_INCLUDE];
       delete body.previous_response_id;
+      applyPersistent(body, turn, config.persistentProfile, {hosted:publicOpenAI,chat:chatGptBackend,owner:reasoningOwner,estimate});
     }
     // ChatGPT's account/Codex backend is not the public Responses API.
     // It rejects output limits, including explicit caller or extra values.
@@ -168,7 +172,6 @@ export function createOpenAICompatibleModelAdapter({ config = {}, fetchImpl = gl
     if (recoveryContext?.nextModelCall) modelCall = await recoveryContext.nextModelCall();
     const requestId = idFactory();
     const identity = providerIdentity(config);
-    const callbackIdentity = { requestId, modelCall, provider: 'openai-compatible', providerName: identity.accountName, connectionId: identity.accountId };
     const timing = providerTiming({ identity, traceLogger, requestId, provider: 'openai-compatible', api: mode, model, modelCall, contextBudgetTokens: config.contextTokens ?? config.contextWindow, clock });
     const protectedReasoning = (toolContinuation?.preparedMessages || toolContinuation?.baseMessages || messages || [])
       .flatMap(message => isResponsesReasoning(message?.responsesReasoning) ? message.responsesReasoning.items.map(item => item.encrypted_content) : [])
@@ -195,6 +198,7 @@ export function createOpenAICompatibleModelAdapter({ config = {}, fetchImpl = gl
       // turn. Persist only a redacted debugger projection; the raw body is sent to
       // the provider but must not become a durable trace artifact.
       const providerRequestArtifact = await providerDiagnostic(() => traceLogger?.artifact?.(`provider-request-${requestId}.json`, redactStructuredJsonText(serializedBody, { protectedValues: protectedReasoning }))) || null;
+      const callbackIdentity = { requestId, modelCall, ...requestWindow(config, body.max_output_tokens || body.max_completion_tokens || body.max_tokens), provider: 'openai-compatible', providerName: identity.accountName, connectionId: identity.accountId };
       const requestContextUsage = contextUsageFromRequest({
         promptChars: providerPromptChars,
         bodyChars: serializedBody.length,
@@ -271,6 +275,11 @@ export function createOpenAICompatibleModelAdapter({ config = {}, fetchImpl = gl
       if (replayAssistant && mode === 'openai-responses' && choice.outputOrder?.length) {
         replayAssistant.responsesOutputOrder = choice.outputOrder.filter(item => item.kind !== 'reasoning' || reasoningEnabled);
         replayAssistant.responsesOutputOwner = reasoningOwner;
+        if (turn) {
+          replayAssistant.responsesPersistentRunId = turn.runId;
+          const deadline=data.output?.findLast(item=>item.type==='reasoning_deadline');
+          if (deadline) turn.providerDeadlines.set(reasoningOwner,structuredClone(deadline));
+        }
       }
       const result = {
         ok,

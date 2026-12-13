@@ -1,3 +1,4 @@
+import { POSTGRES_CONVERSATION_STATISTICS_SQL } from './postgres-conversation-statistics.mjs';
 import { POSTGRES_MOD_CONVERSATION_SCHEMA_SQL, POSTGRES_MOD_CONVERSATION_COMMAND_SCHEMA_SQL } from './postgres-mod-conversation-store.mjs';
 import { POSTGRES_GROUP_CHANNEL_SCHEMA_SQL } from './postgres-group-channel-store.mjs';
 import { POSTGRES_MCP_APPS_SQL, POSTGRES_MCP_APP_DOCUMENTS_SQL, POSTGRES_MCP_APP_SANDBOX_SQL } from './postgres-mcp-app-store.mjs';
@@ -58,7 +59,8 @@ import { POSTGRES_AGENT_REGISTRY_SCHEMA_SQL } from './postgres-agent-registry.mj
 import { V1_AGENT_PROFILE_SCHEMA_SQL } from './postgres-agent-profile-store.mjs';
 import { POSTGRES_MODEL_SETTINGS_SCHEMA_SQL, POSTGRES_MINION_MODEL_SETTINGS_SCHEMA_SQL, POSTGRES_PROVIDER_POOL_SCHEMA_SQL } from './postgres-model-settings-store.mjs';
 import { POSTGRES_MCP_SETTINGS_SCHEMA_SQL, POSTGRES_MCP_VERIFY_TLS_SQL, POSTGRES_MCP_TIMEOUT_SQL } from './postgres-mcp-settings-store.mjs';
-import { POSTGRES_TASK_BOARD_SCHEMA_SQL } from './postgres-task-board-store.mjs';
+import { POSTGRES_TASK_BOARD_SCHEMA_SQL, POSTGRES_TASK_BOARD_PROJECT_SKILLS_SQL } from './postgres-task-board-store.mjs';
+import { PROJECT_DIRECTIVES_SQL } from './project-directives.mjs';
 import { POSTGRES_TASK_AUDIT_SCHEMA_SQL } from './postgres-task-audit-schema.mjs';
 import { POSTGRES_SCHEDULED_JOB_SCHEMA_SQL } from './postgres-scheduled-job-store.mjs';
 import { POSTGRES_DREAM_SETTINGS_SCHEMA_SQL } from './postgres-dream-settings-store.mjs';
@@ -540,4 +542,28 @@ CREATE INDEX task_board_prerequisite_idx ON task_board_tasks(project_id,prerequi
   { version: 136, name: 'mod-minion-claim-token', sql: `
 ALTER TABLE mod_minion_jobs ADD COLUMN claim_token UUID;
 ` },
+  { version: 137, name: 'conversation-planner-statistics', sql: POSTGRES_CONVERSATION_STATISTICS_SQL },
+  { version: 138, name: 'operator-decisions', sql: `
+CREATE SEQUENCE operator_decision_seq;
+CREATE TABLE operator_decisions (
+ id UUID PRIMARY KEY, owner_key TEXT NOT NULL, request_key TEXT NOT NULL,
+ origin JSONB NOT NULL, request JSONB NOT NULL, answer JSONB,
+ created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(), requested_seq BIGINT NOT NULL, answered_seq BIGINT,
+ CHECK ((answer IS NULL) = (answered_seq IS NULL)), UNIQUE(owner_key,request_key)
+);
+CREATE INDEX operator_decisions_pending ON operator_decisions(requested_seq) WHERE answer IS NULL;
+CREATE INDEX operator_decisions_history ON operator_decisions(answered_seq) WHERE answer IS NOT NULL;
+CREATE INDEX operator_decisions_requests ON operator_decisions(owner_key,requested_seq);
+CREATE INDEX operator_decisions_answers ON operator_decisions(owner_key,answered_seq) WHERE answered_seq IS NOT NULL;
+ALTER TABLE workflow_follow_through_waits ADD COLUMN decision_id UUID UNIQUE REFERENCES operator_decisions(id);
+ALTER TABLE workflow_follow_through_waits DROP CONSTRAINT workflow_follow_through_trigger_shape;
+ALTER TABLE workflow_follow_through_waits ADD CONSTRAINT workflow_follow_through_trigger_shape CHECK (
+ (num_nonnulls(mod_return_id,decision_id)=0 AND num_nonnulls(repository,workflow,run_id,run_attempt,head_sha)=5)
+ OR (num_nonnulls(mod_return_id,decision_id)=1 AND num_nonnulls(repository,workflow,run_id,run_attempt,head_sha)=0)
+);
+DROP INDEX workflow_follow_through_github_poll_idx;
+CREATE INDEX workflow_follow_through_github_poll_idx ON workflow_follow_through_waits(github_poll_due_at,id)
+ WHERE status='waiting' AND mod_return_id IS NULL AND decision_id IS NULL;
+` },
+  { version: 139, name: 'task-board-project-skills', sql: POSTGRES_TASK_BOARD_PROJECT_SKILLS_SQL + PROJECT_DIRECTIVES_SQL },
 ]);
