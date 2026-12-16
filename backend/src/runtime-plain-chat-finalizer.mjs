@@ -1,3 +1,4 @@
+import { requireAgentId } from './config.mjs';
 import { mcpAppActivity, mcpAppDescriptor } from './mcp-app-protocol.mjs';
 import { sanitizeProviderMessage } from './model-failure.mjs';
 import { chatResultMetadata } from './chat-result-metadata.mjs';
@@ -11,6 +12,7 @@ import { deriveRunEvidence, persistRunEvidence } from './run-evidence.mjs';
 import { buildExecutionDigest } from './execution-digest.mjs';
 import { persistGeneratedArtifact } from './generated-artifact-store.mjs';
 import { projectModelFailure, projectModelRecoveryMetadata } from './model-recovery-projection.mjs';
+import { retainedStreamMetadata } from './streamed-answer-retention.mjs';
 
 const PERSISTED_CHAT_LOOP_ITERATIONS = 96;
 
@@ -177,7 +179,7 @@ export function enforcePlainChatTerminalIntegrity({ modelOk = false, answerText 
   };
 }
 
-export async function appendChatToolLoopEntries({ stores = null, agentId = 'hatchet', sessionRoot, dataRoot = null, sessionId, logger, loop = null } = {}) {
+export async function appendChatToolLoopEntries({ stores = null, agentId, sessionRoot, dataRoot = null, sessionId, logger, loop = null } = {}) {
   if (!loop?.iterations?.length && !loop?.toolResults?.length) return;
   const iterations = loop.iterations?.length ? loop.iterations : [{ iteration: null, toolCalls: [], proposalExecution: { toolResults: loop.toolResults || [] } }];
   for (const iteration of iterations.slice(-PERSISTED_CHAT_LOOP_ITERATIONS)) {
@@ -245,7 +247,7 @@ export async function appendChatToolLoopEntries({ stores = null, agentId = 'hatc
 }
 
 export async function finalizePlainChatRuntimeResult({
-  stores = null, agentId = 'hatchet',
+  stores = null, agentId,
   sessionRoot,
   dataRoot,
   logger,
@@ -276,11 +278,12 @@ export async function finalizePlainChatRuntimeResult({
   executionContext = null,
   subjectScope = null,
 } = {}) {
-  const { model, proposal, answerText, generatedArtifactSources = [], chatToolLoop, contextUsage } = modelTurn || {};
+  const { model, proposal, answerText, streamedAnswer, streamedThoughts = [], generatedArtifactSources = [], chatToolLoop, contextUsage } = modelTurn || {};
   const recoveryMetadata = modelTurn?.budgetExhausted ? {} : projectModelRecoveryMetadata(modelTurn);
   // Unknown/legacy failures get a fixed safe code, not provider/error prose.
   if (model && !model.ok && !modelTurn?.budgetExhausted && !recoveryMetadata.modelFailure) recoveryMetadata.modelFailure = projectModelFailure({});
   validateRuntimeInvariantsBeforeSideEffects({ runtimeTurn, canonicalTurnEnvelope, chatToolLoop });
+  requireAgentId(agentId);
 
   // Persistence is all-or-error and precedes assistant-turn storage. Never
   // serialize adapter sources: only returned normalized metadata with a runtime
@@ -311,11 +314,13 @@ export async function finalizePlainChatRuntimeResult({
   // Completion evidence is structured runtime metadata. It must not become
   // assistant transcript content; the transcript is the user-visible answer.
   const finalAnswerText = terminalIntegrity.answerText;
+  const retainedProgress = retainedStreamMetadata({ streamedAnswer, finalAnswer: finalAnswerText, thoughts: streamedThoughts, runId: logger.runId, status: recoveryMetadata.modelFailure?.origin === 'cancelled' ? 'cancelled' : decision === 'answered' ? 'complete' : 'failed' });
   const compactLoop = compactChatToolLoop(chatToolLoop);
   await appendChatToolLoopEntries({ stores, agentId, sessionRoot, dataRoot, sessionId, logger, loop: chatToolLoop });
+  const thoughtStatus = modelTurn?.thoughtPartial === true ? { thoughtPartial: true } : {};
   let assistantTurn = null;
-  if (finalAnswerText !== null && model?.ok) {
-    const originalTranscript = model.api === 'openai-responses' && model.nativeTranscript;
+  if (model?.ok && (finalAnswerText !== null || retainedProgress.progress)) {
+    const originalTranscript = finalAnswerText !== null && model.api === 'openai-responses' && model.nativeTranscript;
     const originalRound = Array.isArray(originalTranscript)
       ? originalTranscript.slice(originalTranscript.findLastIndex(item => item.role === 'user') + 1) : [];
     if (originalRound.at(-1)?.role === 'assistant' && originalRound.every(item => ['assistant', 'tool'].includes(item.role))) {
@@ -327,11 +332,11 @@ export async function finalizePlainChatRuntimeResult({
       stores, agentId, sessionRoot,
       sessionId,
       role: 'assistant',
-      content: finalAnswerText,
-      ...(decision === 'incomplete' ? { entersPrompt: false } : {}),
+      content: finalAnswerText ?? '',
+      ...(finalAnswerText === null || decision === 'incomplete' ? { entersPrompt: false } : {}),
       runId: logger.runId,
       traceDir: logger.traceDir,
-      metadata: { ...assistantTurnMetadata({ subjectScope, decision, proposal, outputArtifacts, compactLoop, acceptanceChecklist, integrityViolation: terminalIntegrity.integrityViolation, ...recoveryMetadata }), ...(model?.providerPool ? { providerPool: model.providerPool } : {}) },
+      metadata: { ...retainedProgress, ...thoughtStatus, ...assistantTurnMetadata({ subjectScope, decision, proposal, outputArtifacts, compactLoop, acceptanceChecklist, integrityViolation: terminalIntegrity.integrityViolation, ...recoveryMetadata }), ...(model?.providerPool ? { providerPool: model.providerPool } : {}) },
     });
   }
   if (model && !model.ok) {
@@ -343,7 +348,7 @@ export async function finalizePlainChatRuntimeResult({
       entersPrompt: false,
       runId: logger.runId,
       traceDir: logger.traceDir,
-      metadata: { ...(subjectScope ? { subjectScope } : {}), decision, ...(modelTurn?.budgetExhausted ? {reason:'time_budget_exhausted'} : {}), ...chatResultMetadata({ ok: false, decision, ...recoveryMetadata }) },
+      metadata: { ...retainedProgress, ...thoughtStatus, ...(subjectScope ? { subjectScope } : {}), decision, ...(modelTurn?.budgetExhausted ? {reason:'time_budget_exhausted'} : {}), ...chatResultMetadata({ ok: false, decision, ...recoveryMetadata }) },
     });
   }
   const outcome = buildOutcome({
@@ -357,7 +362,7 @@ export async function finalizePlainChatRuntimeResult({
     chatToolLoop,
   });
   const runEvidence = deriveRunEvidence({
-    agentId: executionContext?.agentId || session?.agentId || null,
+    agentId,
     sessionId,
     runId: logger.runId,
     traceDir: logger.traceDir,

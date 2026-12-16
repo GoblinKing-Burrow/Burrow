@@ -1,9 +1,14 @@
+import { remoteHostId } from './execution-host-identity.mjs';
+import { admitPrompt, admissionAdapter } from './prompt-admission.mjs';
+import { assertRequestBytes } from './request-resource-budgets.mjs';
+import { MOD_CAPABILITY_RESULT_MAX_BYTES } from './mod-capability-envelope.mjs';
 import { createModBoardAndGroups } from './mod-board-groups.mjs';
 import { createModOperatorDecisions } from './mod-operator-decisions.mjs';
-import { authorizeAuditorJob } from './auditor-thread-evidence.mjs';
+import { MOD_MINION_HARNESSES as HARNESSES } from './mod-minions.mjs';
+import { authorizeThreadJob, threadAssignmentReader } from './calling-thread-grants.mjs';
 import { continuityStateStore } from './postgres-continuity-state-store.mjs';
 import { isInternalContextSession } from './model-context-boundary.mjs';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { readModConversationPage } from './mod-conversation-pager.mjs';
 import { GROUP_CHANNEL_AGENT_ID, groupChannelConversation, groupParticipantConversation,
@@ -89,7 +94,7 @@ function summarizedRun(run) {
 }
 
 // Only this core-side service has access to PostgreSQL secrets and provider credentials.
-export function createModCapabilities({ resolveAgentRuntime, resolveAgentWorkspaceRoot, fetchImpl = fetch, ownerModId, scheduledJobScheduler = null, externalTurnDispatcher = null, generationDispatcher = null, conversationService = null, minionDispatcher = null, stores = null, modStore = null, runtimeDiagnostics = null, activeAgentRuns = null, groupChannelRuns = null, pendingHttpRuns = null, modManagement = null, coreApi = null, groupChat = null, taskBoardReader = null, modAuthority = null, modContinuity = null, isContinuityAvailable = null, groupChannelRoot = null } = {}) {
+export function createModCapabilities({ callingThreadEnabled = false, resolveAgentRuntime, resolveAgentWorkspaceRoot, fetchImpl = fetch, ownerModId, scheduledJobScheduler = null, externalTurnDispatcher = null, generationDispatcher = null, conversationService = null, minionDispatcher = null, stores = null, modStore = null, runtimeDiagnostics = null, activeAgentRuns = null, groupChannelRuns = null, pendingHttpRuns = null, modManagement = null, coreApi = null, groupChat = null, taskBoardReader = null, modAuthority = null, modContinuity = null, isContinuityAvailable = null, groupChannelRoot = null } = {}) {
   if (typeof resolveAgentRuntime !== 'function') throw new Error('mod_agent_resolver_required');
   const injected = stores || {};
   for (const key of ['agents','models','scheduledJobs','conversations']) if (!injected[key]) throw new Error(`mod_${key}_store_required`);
@@ -171,18 +176,55 @@ export function createModCapabilities({ resolveAgentRuntime, resolveAgentWorkspa
         conversationId: caller.conversationId || null, runId: caller.runId || null }) });
   }
   const ownedJob = (store, jobId) => store.getOwnedJob(schedulerOwner(), bounded(jobId, 96));
-  function page(input = {}, max = 100) { const value = plain(input); const limit = count(value.limit, 50, max); let offset = 0; if (value.cursor !== undefined && value.cursor !== null) { let cursor; try { cursor = JSON.parse(Buffer.from(bounded(value.cursor, 512), 'base64url').toString('utf8')); } catch { invalid(); } if (cursor?.ownerModId !== schedulerOwner() || !Number.isSafeInteger(cursor.offset) || cursor.offset < 1) invalid(); offset = cursor.offset; } return { value, limit, offset }; }
-  const cursor = (offset) => Buffer.from(JSON.stringify({ ownerModId: schedulerOwner(), offset })).toString('base64url');
-  function budgetPage(key, candidates, { offset, limit, transform = (item) => item } = {}) {
-    const items = [];
-    for (const candidate of candidates.slice(0, limit)) {
-      const item = transform(candidate);
-      const tentative = { [key]: [...items, item], hasMore: true, nextCursor: cursor(offset + items.length + 1) };
-      if (resultBytes(tentative) > SCHEDULER_PAGE_MAX_BYTES) break;
-      items.push(item);
+  async function schedulerPage(key, input = {}) {
+    const runs = key === 'runs';
+    const value = exactKeys(plain(input), ['cursor', 'limit', runs ? 'jobId' : 'enabled']);
+    const limit = count(value.limit, 50, 100);
+    const owner = schedulerOwner();
+    const jobId = runs ? bounded(value.jobId, 96) : null;
+    if (value.enabled !== undefined && typeof value.enabled !== 'boolean') invalid();
+    const enabled = value.enabled ?? null;
+    const scope = JSON.stringify(['mod-scheduler-v1', owner, key, jobId, enabled]);
+    const encode = position => {
+      const data = Buffer.from(JSON.stringify(position)).toString('base64url');
+      return data + '.' + createHmac('sha256', settingsKeyFromEnvironment()).update(scope).update(data).digest('base64url');
+    };
+    let after = null;
+    if (value.cursor != null) {
+      try {
+        after = JSON.parse(Buffer.from(bounded(value.cursor, 2048).split('.')[0], 'base64url'));
+        if (encode(after) !== value.cursor) invalid();
+      } catch { invalid(); }
     }
-    const hasMore = items.length < candidates.length;
-    return { [key]: items, hasMore, nextCursor: hasMore ? cursor(offset + items.length) : null };
+    const page = await withJobs(async store => {
+      if (runs && !await ownedJob(store, jobId)) throw new Error('scheduled_job_not_found');
+      const options = { limit, after, includeTotal: false };
+      if (runs && store.listRunsPage) return store.listRunsPage(jobId, options);
+      if (!runs && store.listJobsPage) return store.listJobsPage({ ...options, ownerModId: owner, enabled });
+      // Legacy injected stores lack native keysets. Resume only at a known anchor.
+      const legacy = { ownerModId: owner, offset: 0, limit: Number.MAX_SAFE_INTEGER };
+      const rows = runs ? await store.listRuns(jobId, legacy) : await store.listJobs({ ...legacy, enabled });
+      if (!runs) rows.sort((a, b) => Buffer.compare(Buffer.from(a.id), Buffer.from(b.id)));
+      const start = !after ? 0 : runs ? rows.findIndex(row => row.id === after) + 1
+        : rows.filter(row => Buffer.compare(Buffer.from(row.id), Buffer.from(after)) <= 0).length;
+      if (runs && after && !start) invalid();
+      return { [key]: rows.slice(start, start + limit), hasMore: rows.length > start + limit };
+    });
+    const items = [];
+    let nextCursor = null;
+    for (const [i, row] of page[key].entries()) {
+      const more = page.hasMore || i + 1 < page[key].length;
+      const next = more ? encode(page.positions?.[i] ?? row.id) : null;
+      const fits = rows => resultBytes({ [key]: rows, hasMore: more, nextCursor: next }) <= SCHEDULER_PAGE_MAX_BYTES;
+      const item = fits([row]) ? row : runs ? summarizedRun(row) : { id: row.id, detailRequired: true };
+      if (!fits([...items, item])) {
+        if (!items.length) throw new Error('mod_scheduler_row_too_large');
+        break;
+      }
+      items.push(item);
+      nextCursor = next;
+    }
+    return { [key]: items, hasMore: Boolean(nextCursor), nextCursor };
   }
   async function agentRoot(id) {
     bounded(id, 96);
@@ -306,7 +348,7 @@ export function createModCapabilities({ resolveAgentRuntime, resolveAgentWorkspa
       return conversationService.request(schedulerOwner(), input);
     },
     continuitySupported: Boolean(modContinuity),
-    supportsCallingThreadEvidence: ownerModId === 'burrow-auditor' && minionDispatcher?.supportsCallingThreadEvidence === true && Boolean(modStore?.get && stores?.minions?.saveThreadView),
+    supportsCallingThreadEvidence: callingThreadEnabled === true && minionDispatcher?.supportsCallingThreadEvidence === true && Boolean(modStore?.get && stores?.minions?.saveThreadView),
     suspendContinuity: () => modContinuity?.suspendOwner(continuityHandle),
     resumeContinuity: () => modContinuity?.resumeOwner(continuityHandle),
     registerContinuity,
@@ -327,13 +369,7 @@ export function createModCapabilities({ resolveAgentRuntime, resolveAgentWorkspa
     managementSubmit: (input, options) => manage('submit', input, options),
     managementOperation: (input, options) => manage('operation', input, options),
     async getOperatorTimezone() { return { timezone: await injected.scheduledJobs.effective(null) }; },
-    async listScheduledJobs(input) {
-      const { value, limit, offset } = page(input);
-      if (!Number.isSafeInteger(offset) || offset < 0) invalid();
-      if (value.enabled !== undefined && typeof value.enabled !== 'boolean') invalid();
-      const jobs = await withJobs((store) => store.listJobs({ ownerModId: schedulerOwner(), enabled: value.enabled ?? null, limit: limit + 1, offset }));
-      return budgetPage('jobs', jobs, { offset, limit });
-    },
+    async listScheduledJobs(input) { return schedulerPage('jobs', input); },
     async readScheduledJob(input) {
       const value = plain(input); const job = await withJobs((store) => ownedJob(store, value.jobId));
       if (!job) throw new Error('scheduled_job_not_found'); return job;
@@ -353,13 +389,7 @@ export function createModCapabilities({ resolveAgentRuntime, resolveAgentWorkspa
       const value = plain(input); const job = await withJobs((store) => store.deleteJob(value.jobId, { ownerModId: schedulerOwner() }));
       if (!job) throw new Error('scheduled_job_not_found'); return job;
     },
-    async listScheduledJobRuns(input) {
-      const { value, limit, offset } = page(input, 100); const jobId = bounded(value.jobId, 96);
-      if (!Number.isSafeInteger(offset) || offset < 0) invalid();
-      const exists = await withJobs((store) => ownedJob(store, jobId)); if (!exists) throw new Error('scheduled_job_not_found');
-      const runs = await withJobs((store) => store.listRuns(jobId, { ownerModId: schedulerOwner(), limit: limit + 1, offset }));
-      return budgetPage('runs', runs, { offset, limit, transform: (run) => resultBytes({ runs: [run], hasMore: true, nextCursor: cursor(offset + 1) }) <= SCHEDULER_PAGE_MAX_BYTES ? run : summarizedRun(run) });
-    },
+    async listScheduledJobRuns(input) { return schedulerPage('runs', input); },
     async triggerScheduledJob(input) {
       const value = plain(input); const jobId = bounded(value.jobId, 96);
       if (!(await withJobs((store) => ownedJob(store, jobId)))) throw new Error('scheduled_job_not_found');
@@ -613,10 +643,11 @@ export function createModCapabilities({ resolveAgentRuntime, resolveAgentWorkspa
 
     },
     async readConversation(input, { signal } = {}) {
-      const { agentId, sessionId, archiveId = null, limit, before = null, from = null, to = null } = plain(input);
+      const { agentId, sessionId, archiveId = null, limit, before = null, from = null, to = null, oversizedTurn } = plain(input);
       const isRoom = agentId === GROUP_CHANNEL_AGENT_ID;
       if (isRoom && archiveId !== null) invalid();
-      bounded(sessionId, 128);
+      if (oversizedTurn !== undefined && oversizedTurn !== 'json-v1') invalid();
+      bounded(sessionId, isRoom ? 128 : MOD_CAPABILITY_RESULT_MAX_BYTES);
       if (archiveId !== null) bounded(archiveId, 256);
       if (before !== null) bounded(before, 8192);
       for (const date of [from, to]) if (date !== null) bounded(date, 64);
@@ -625,7 +656,7 @@ export function createModCapabilities({ resolveAgentRuntime, resolveAgentWorkspa
       const readArchivePage = !isRoom ? null : async pageOptions => {
         try {
           const page = await readGroupArchivePage({ rootDir, conversationStore, sessionId, ...pageOptions,
-            cursorSecret: settingsKeyFromEnvironment() });
+            cursorSecret: oversizedTurn ? createHash('sha256').update('mod-room-json-v1\0').update(settingsKeyFromEnvironment()).digest() : settingsKeyFromEnvironment() });
           return page ? { ...page, turns: page.entries.reverse() } : null;
         } catch (error) {
           if (error?.code === 'archive_group_cursor_stale') throw new Error('mod_conversation_cursor_stale');
@@ -633,7 +664,7 @@ export function createModCapabilities({ resolveAgentRuntime, resolveAgentWorkspa
           throw error;
         }
       };
-      const page = await readModConversationPage({ rootDir, conversationStore, readArchivePage, agentId, sessionId, archiveId, limit: count(limit, 50, 100), before, from, to, signal });
+      const page = await readModConversationPage({ rootDir, conversationStore, readArchivePage, agentId, sessionId, archiveId, limit: count(limit, 50, 100), before, from, to, oversizedTurn, signal });
       if (!page) throw new Error('archive_conversation_not_found');
       // Preserve the archive reader's completeness marker: legacy snapshots can
       // still expose their retained turns without claiming the missing history.
@@ -693,7 +724,9 @@ export function createModCapabilities({ resolveAgentRuntime, resolveAgentWorkspa
     },
     async createForgeImage(input) {
       const value = exactKeys(plain(input), ['prompt', 'idempotencyKey', 'referenceImages']);
-      const prompt = bounded(value.prompt, 100_000);
+      const prompt = value.prompt;
+      if (typeof prompt !== 'string' || !prompt) invalid();
+      assertRequestBytes(value);
       const idempotencyKey = bounded(value.idempotencyKey, 256);
       const store = forgeStore();
       const result = await store.create({ mode: 'image', prompt, idempotencyKey: `${forgeKeyPrefix()}${idempotencyKey}` }, { ownerModId: forgeOwner(), ...(value.referenceImages === undefined ? {} : { referenceImages: value.referenceImages }) });
@@ -728,8 +761,7 @@ export function createModCapabilities({ resolveAgentRuntime, resolveAgentWorkspa
       if (!minionDispatcher) throw new Error('mod_minions_unavailable');
       const value = exactKeys(plain(input), ['executionHostIds']);
       const ids = value.executionHostIds ?? [];
-      if (!Array.isArray(ids) || ids.length > 100 || ids.some(id => typeof id !== 'string' ||
-        !id.trim() || id !== id.trim() || id.length > 256 || (id !== 'local' && !/^[^:\s]+:[^\s]+$/.test(id)))) invalid();
+      if (!Array.isArray(ids) || ids.length > 100 || ids.some(id => id !== 'local' && !remoteHostId(id))) invalid();
       return minionDispatcher.catalog({ executionHostIds: [...new Set(ids)] });
     },
     async submitMinion(input) {
@@ -737,20 +769,24 @@ export function createModCapabilities({ resolveAgentRuntime, resolveAgentWorkspa
       const value = exactKeys(plain(input), ['idempotencyKey', 'task', 'harness', 'connectionId', 'model',
         'reasoningEffort', 'executionHostId', 'target', 'callingThreadEvidenceRef']);
       const idempotencyKey = bounded(value.idempotencyKey, 256);
-      const task = bounded(value.task, 100_000);
-      if (!idempotencyKey.trim() || !task.trim() || !['burrow', 'codex', 'claude', 'gemini', 'antigravity'].includes(value.harness)) invalid();
+      const task = value.task;
+      if (typeof task !== 'string' || !task) invalid();
+      assertRequestBytes(value);
+      if (!idempotencyKey.trim() || !task.trim() || !HARNESSES.includes(value.harness)) invalid();
       bounded(value.connectionId, 128);
       bounded(value.model, 256);
       if (value.reasoningEffort !== undefined && value.reasoningEffort !== null) bounded(value.reasoningEffort, 32);
-      const executionHostId = value.executionHostId === undefined ? 'local' : bounded(value.executionHostId, 256);
-      if (executionHostId !== 'local' && !/^[^:\s]+:[^\s]+$/.test(executionHostId)) invalid();
+      const executionHostId = value.executionHostId === undefined ? 'local' : value.executionHostId;
+      if (executionHostId !== 'local' && !remoteHostId(executionHostId)) invalid();
       const target = exactKeys(plain(value.target), ['kind', 'root']);
       if (target.kind !== 'filesystem' || !path.isAbsolute(bounded(target.root, 4096))) invalid();
       const payload = { task, harness: value.harness, connectionId: value.connectionId, model: value.model,
         reasoningEffort: value.reasoningEffort ?? null, executionHostId,
         target: { kind: 'filesystem', root: target.root } };
       if (Object.hasOwn(value, 'callingThreadEvidenceRef')) {
-        await authorizeAuditorJob({ ref: value.callingThreadEvidenceRef, ownerModId, key: idempotencyKey, payload, db: stores.minions, modStore });
+        if (callingThreadEnabled !== true) throw new Error('mod_calling_thread_evidence_unavailable');
+        await authorizeThreadJob({ ref: value.callingThreadEvidenceRef, ownerModId, key: idempotencyKey, payload,
+          db: stores?.minions, readAssignment: modStore?.get && threadAssignmentReader(() => modStore) });
         payload.callingThreadEvidenceRef = value.callingThreadEvidenceRef;
       }
       return minionDispatcher.submit({ ownerModId: schedulerOwner(), idempotencyKey, payload });
@@ -800,7 +836,7 @@ export function createModCapabilities({ resolveAgentRuntime, resolveAgentWorkspa
 
 export function canonicalGenerationInput(value) {
   bounded(value.connectionId, 128); bounded(value.model, 256);
-  if (typeof value.prompt !== 'string' || !value.prompt || value.prompt.length > 100_000) invalid();
+  if (typeof value.prompt !== 'string' || !value.prompt) invalid();
   positiveSafeInteger(value.maxTokens);
   optionalTemperature(value.temperature);
   if (value.effort !== undefined && value.reasoningEffort !== undefined && value.effort !== value.reasoningEffort) invalid();
@@ -821,11 +857,13 @@ export function canonicalGenerationInput(value) {
 function normalizeGenerationImages(value) {
   const attachments = normalizeExternalTurnAttachments(value);
   if (attachments.some(item => !item.type.toLowerCase().startsWith('image/'))) invalid();
-  return attachments;
+  // Retain the generation protocol's canonical default, not upload provenance.
+  return attachments.map(({ content, ...item }) => ({ ...item, encoding: item.encoding || 'utf8', content }));
 }
 
 export function createModTextGenerator({ models, fetchImpl = fetch }) {
-  return async function generateText(input, { signal } = {}) {
+  async function generateText(input, { signal, preflight = false } = {}) {
+      assertRequestBytes(input);
       const { connectionId, model, prompt, maxTokens, effort, reasoningEffort, temperature } = plain(input);
       const attachments = normalizeGenerationImages(plain(input).attachments);
       bounded(connectionId, 128); bounded(model, 256);
@@ -842,7 +880,7 @@ export function createModTextGenerator({ models, fetchImpl = fetch }) {
       if (signal?.aborted) throw new Error('mod_capability_cancelled');
       const config = await resolveModelConfig({ modelConnectionId: connectionId, model, fetchImpl, modelSettings: models, abortSignal: signal,
         ...(requestedEffort === undefined ? {} : { model_reasoning_effort: requestedEffort }),
-        ...(requestedTemperature === undefined ? {} : { temperature: requestedTemperature }) });
+        ...(requestedTemperature === undefined ? {} : { temperature: requestedTemperature }) }, { resolveCredentials: !preflight });
       if (requestedEffort !== undefined && requestedEffort !== 'off' && Array.isArray(config.reasoningEfforts) && config.reasoningEfforts.length && !config.reasoningEfforts.includes(requestedEffort)) throw new Error('model_reasoning_effort_not_supported');
       if (requestedTemperature !== undefined && config.supportsTemperature === false) throw new Error('model_temperature_not_supported');
       if (attachments.length && config.supportsVision !== true) throw new Error('model_vision_not_supported');
@@ -853,7 +891,11 @@ export function createModTextGenerator({ models, fetchImpl = fetch }) {
           { type: 'text', text: prompt },
           ...attachments.map(attachment => ({ type: 'image_url', image_url: { url: attachment.content } })),
         ] }] : undefined;
-        result = await createModelAdapter({ config, fetchImpl }).complete({ prompt: messages ? null : prompt, ...(messages ? { messages } : {}), ...(tokens === undefined ? {} : { maxTokens: tokens }), tools: null, signal });
+        const adapter = preflight ? admissionAdapter(config) : createModelAdapter({ config, fetchImpl });
+        const request = { ...(messages ? { messages } : { prompt }), ...(tokens === undefined ? {} : { maxTokens: tokens }), tools: null };
+        admitPrompt({ config, adapter, request });
+        if (preflight) return;
+        result = await adapter.complete({ ...request, signal });
       } catch (error) {
         if (signal?.aborted || error?.name === 'AbortError') throw new Error('mod_capability_cancelled');
         throw error;
@@ -863,5 +905,7 @@ export function createModTextGenerator({ models, fetchImpl = fetch }) {
       const text = result.choice.text;
       if (typeof text !== 'string' || (result.choice.finishReason === 'max_tokens' && !text)) throw modelGenerationFailure(result, 'model_generation_failed');
       return { text };
-  };
+  }
+  generateText.preflight = input => generateText(input, { preflight: true });
+  return generateText;
 }

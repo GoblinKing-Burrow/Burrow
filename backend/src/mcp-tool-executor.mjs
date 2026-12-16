@@ -1,4 +1,6 @@
-import { captureAuditorThread } from './auditor-thread-evidence.mjs';
+import { inlineProjectSkills } from './inline-project-skills.mjs';
+import { isCoreResponseOverflow } from './core-api-dispatch.mjs';
+import { captureCallingThread } from './calling-thread-evidence.mjs';
 import { mcpAppActivity, mcpAppDescriptor, mcpCallToolResult, mcpConnectionValues, mcpObject, modelMcpOutput,
   safeMcpAppJson, validMcpResourceUri, MAX_MCP_APP_ARGUMENT_BYTES, MAX_MCP_APP_RESULT_BYTES } from './mcp-app-protocol.mjs';
 import { mcpAppSourceName } from './postgres-mcp-app-store.mjs';
@@ -62,6 +64,12 @@ async function recordMcpApp({ action, selected, store, agentId, sessionId, conve
 // remain the caller's responsibility; grant and live mod checks are local here.
 export async function executeMcpTool({ action, modelConfig = null, executionContext = null, agentId = null, sessionId = null, conversationId = null, resolvedConversationId = null, workspaceRoot = null, rootDir = null, abortSignal = null, traceLogger = null, invokeMcp = invokeMcpTool, surface = 'model' } = {}) {
   const cutoff = Date.now();
+  if (action.tool === 'mcp_call') {
+    if (resolvedConversationId != null && conversationId != null && resolvedConversationId !== conversationId)
+      throw new Error('tool_caller_identity_mismatch');
+    conversationId ??= resolvedConversationId;
+    resolvedConversationId = conversationId;
+  }
   if (action.tool === 'mcp_providers') return { result: mcpProvidersReceipt({ connections: executionContext?.mcpConnections, grants: executionContext?.mcpTools, agentId }) };
   if (action.tool === 'mcp_capabilities') return { result: mcpCapabilitiesReceipt({ connections: executionContext?.mcpConnections, grants: executionContext?.mcpTools, provider: action.mcpProvider, query: action.query, cursor: action.cursor, limit: action.limit }) };
   if (action.tool !== 'mcp_call') throw new Error('mcp_tool_unsupported');
@@ -98,12 +106,12 @@ export async function executeMcpTool({ action, modelConfig = null, executionCont
       selected = current;
     }
     abortSignal?.throwIfAborted();
-    const evidenceRef = await captureAuditorThread({ action, modelConfig, connection: selected.connection, context: executionContext, agentId, sessionId, conversationId, cutoff, surface });
+    const evidenceRef = await captureCallingThread({ action, modelConfig, connection: selected.connection, context: executionContext, agentId, sessionId, conversationId, cutoff, surface });
     abortSignal?.throwIfAborted();
     const output = selected.connection.transport === 'mod'
       ? await selected.connection.invoke(action.mcpToolName, action.mcpArguments, { context: { ...(evidenceRef ? { callingThreadEvidenceRef: evidenceRef } : {}), agentId, sessionId, conversationId, runId: executionContext?.parentRunId || null, followThroughOrigin: executionContext?.followThroughOrigin || null }, abortSignal })
       : await invokeMcp(selected.connection, { apiKey: selected.connection.apiKey, headers: selected.connection.headers, environmentVariables: selected.connection.environmentVariables, toolName: action.mcpToolName, arguments: action.mcpArguments, preserveContentResults: true, signal: abortSignal, ...(surface === 'app' ? { maxStdoutBytes: MAX_MCP_APP_RESULT_BYTES } : {}) });
-    if (evidenceRef) await executionContext.stores.minions.discardUnadmittedThreadView(evidenceRef).catch(() => {});
+    if (evidenceRef) await executionContext.stores.minions.discardUnadmittedThreadView(selected.connection.mod.id, evidenceRef).catch(() => {});
     const protectedOutput = selected.connection.transport === 'mod'
       ? protectToolOutput(output, { registry: executionContext?.protectedValues,
         managedIssuer: (declaration) => {
@@ -141,6 +149,15 @@ export async function executeMcpTool({ action, modelConfig = null, executionCont
       ...(withheld ? { error: 'mcp_sensitive_response_withheld' } : {}),
       ...(protectedValues.length ? { protectedValues } : {}),
     };
+    if (surface === 'model' && result.ok && selected.connection.transport === 'mod' &&
+        output?.ok === true && output.projectSkillBinding && selected.connection.mod.contributions?.taskBoard?.projectContext) {
+      // Do not turn a committed operation into a retry on guidance failure.
+      try {
+        const guidance = await inlineProjectSkills({ stores:executionContext.stores, owner:selected.connection.mod.id,
+          agentId,sessionId,binding:output.projectSkillBinding });
+        if (guidance) result.projectGuidance = guidance;
+      } catch { result.projectGuidance = {error:'project_guidance_unavailable'}; }
+    }
     // A model-only tool may still attach its view. App visibility controls
     // calls *from* the View, not this already-completed model invocation.
     if (mcpAppResult && surface === 'model') {
@@ -151,10 +168,14 @@ export async function executeMcpTool({ action, modelConfig = null, executionCont
       if (mcpApp) result[mcpAppActivity] = mcpApp;
     }
   } catch (error) {
+    const overflow = !accessError && selected.connection?.transport === 'mod' && isCoreResponseOverflow(error);
     const sensitiveProducer = credentialProducer({ provider: selected.connection?.name || action.mcpProvider, toolName: action.mcpToolName, mcpArguments: action.mcpArguments });
     result = {
       tool: 'mcp_call', ok: false, provider: action.mcpProvider, mcpToolName: action.mcpToolName, connectionId: selected.connection?.id || null,
-      error: accessError || (selected.connection?.transport === 'mod' ? (error?.message === 'mcp_tool_not_granted' ? 'mcp_tool_not_granted' : 'mcp_tool_failed') : publicMcpError(error, 'mcp_tool_failed')),
+      ...(overflow ? { error: 'core_api_response_too_large', outcome: 'unknown', retrySafe: false,
+        message: 'The operation may have completed. Verify its outcome before retrying.' } : {
+        error: accessError || (selected.connection?.transport === 'mod' ? (error?.message === 'mcp_tool_not_granted' ? 'mcp_tool_not_granted' : 'mcp_tool_failed') : publicMcpError(error, 'mcp_tool_failed')),
+      }),
       // Credential providers may place retrieved values in an isError text
       // payload. That payload has not crossed the protection adapter, so do
       // not project free-form diagnostics from it into model-visible state.

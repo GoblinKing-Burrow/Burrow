@@ -1,3 +1,4 @@
+import { projectContextRoute, projectContextWrite } from './project-context-route.mjs';
 import { configureProjectContext } from './project-directives.mjs';
 import { coreApiCaller } from './core-api-dispatch.mjs';
 import { boundaryFailure, boundaryDiagnostic } from './diagnostic-boundary.mjs';
@@ -10,6 +11,7 @@ import path from 'node:path';
 
 import { emitModEvent, modLogIdentity, startModHost } from './mod-host.mjs';
 import { manifestManagedSkills } from './managed-skills.mjs';
+import { MOD_UI_PATH_SEGMENT, isLegacyModUiPath, modUiRoots, snapshotModUi } from './mod-ui-assets.mjs';
 
 // Reserved for mod-owned persistent data; never a discoverable/installable mod.
 export const MOD_DATA_DIRECTORY = 'mod-data';
@@ -18,7 +20,7 @@ const MOD_ID = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 // deliberately retain the original manifest and are never installed mods.
 const MOD_LIFECYCLE_DIRECTORY = /^[a-z0-9]+(?:-[a-z0-9]+)*\.(?:backup-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|uninstall-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?:\.recovery)?)$/;
 const SYSTEM_CAPABILITY_ID = /^[a-z0-9]+(?:[.-][a-z0-9]+)*$/;
-export const SUPPORTED_SYSTEM_MOD_CAPABILITIES = Object.freeze(['execution-provider-v1', 'mod-management-v1', 'core-api-v1']);
+export const SUPPORTED_SYSTEM_MOD_CAPABILITIES = Object.freeze(['execution-provider-v1', 'mod-management-v1', 'core-api-v1', 'calling-thread-v1']);
 const SUPPORTED_SYSTEM_MOD_CAPABILITY_SET = new Set(SUPPORTED_SYSTEM_MOD_CAPABILITIES);
 const ACTIVATION_LOG_CODES = new Set(['mod_activation_failed', 'mod_activation_timeout', 'mod_host_unavailable', 'mod_host_exited', 'mod_host_disconnected', 'mod_host_error', 'mod_host_send_failed', 'mod_tool_description_invalid', 'mod_route_description_invalid', 'mod_route_parameter_invalid', 'system_controller_registration_failed', 'system_controller_registration_invalid']);
 const MIME = Object.freeze({ '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp' });
@@ -49,12 +51,13 @@ function inside(root, relative) {
   if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) throw new Error('mod_path_invalid');
   return resolved;
 }
-function manifestUi(id, root, value = {}) {
+function manifestUi(root, value = {}) {
   const ui = {};
   for (const slot of ['control', 'settings', 'archive']) {
     if (!value?.[slot]) continue;
     const relative = safeRelative(value[slot], `mod_ui_${slot}_invalid`);
-    ui[slot] = { relative, filePath: inside(root, relative), url: `/api/mods/${encodeURIComponent(id)}/${relative.split('/').map(encodeURIComponent).join('/')}` };
+    inside(root, relative);
+    ui[slot] = { relative };
   }
   return ui;
 }
@@ -108,7 +111,7 @@ function manifestContributions(id, value = {}, ui = {}) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(`mod_contributions_invalid:${id}`);
   const contributions = {};
   const capabilities = {};
-  if (ui.settings) capabilities.settingsUi = { endpoint: ui.settings.url };
+  if (ui.settings) capabilities.settingsUi = true;
   if (value.taskBoard !== undefined) {
     const view = value.taskBoard;
     const errorCode = `mod_task_board_view_invalid:${id}`;
@@ -116,6 +119,7 @@ function manifestContributions(id, value = {}, ui = {}) {
     if (view.editor !== undefined && typeof view.editor !== 'boolean') throw new Error(errorCode);
     if (view.selection !== undefined && typeof view.selection !== 'boolean') throw new Error(errorCode);
     if (view.projectContext !== undefined && typeof view.projectContext !== 'boolean') throw new Error(errorCode);
+    try { projectContextRoute(view); } catch { throw new Error(errorCode); }
     contributions.taskBoard = {
       ...(view.projectContext ? { projectContext:true } : {}),
       ...(view.selection ? { selection: true } : {}),
@@ -169,7 +173,7 @@ export async function parseModManifest(root, expectedId) {
   const systemCapabilities = manifestSystemCapabilities(id, manifest);
   const server = manifest.server ? safeRelative(manifest.server, `mod_server_invalid:${id}`) : null;
   if (systemCapabilities.length && !server) throw new Error(`system_mod_server_required:${id}`);
-  const ui = manifestUi(id, root, manifest.ui);
+  const ui = manifestUi(root, manifest.ui);
   const contributions = manifestContributions(id, manifest.contributions, ui);
   const managedSkills = manifestManagedSkills(id, manifest.managedSkills);
   return { id, name, root, manifest, systemCapabilities, managedSkills, server: server ? inside(root, server) : null, ui, contributions };
@@ -241,6 +245,7 @@ export async function cleanupMods(mods = [], { logger = console } = {}) {
   await mods.deletionDispatch?.close?.();
   for (const mod of mods) {
     clearInterval(mod.deletionRetryTimer);
+    mod.uiAssets = null;
     unpublishModAgentProvider(mod);
     const cleanup = mod.lifecycleCleanup;
     mod.lifecycleCleanup = null;
@@ -253,8 +258,8 @@ export async function cleanupMods(mods = [], { logger = console } = {}) {
   }
 }
 
-export async function loadMods({ runtimeRoot, logger = console, executionProviders = null, replaceExecutionProviders = false, resolveAgentRuntime = null, resolveAgentWorkspaceRoot = null, capabilityFetch = fetch, capabilityTimeoutMs, modelCapabilityTimeoutMs, activationTimeoutMs, routeTimeoutMs, cleanupTimeoutMs, systemProcessWatchdogGraceMs, scheduledJobScheduler = null, externalTurnDispatcher = null, generationDispatcher = null, conversationService = null, minionDispatcher = null, stores = null, runtimeDiagnostics = null, activeAgentRuns = null, groupChannelRuns = null, pendingHttpRuns = null, modManagement = null, coreApi = null, modAuthority = null, onlyModIds = null, modStoreFactory = null, enabledModIds = null, modCatalogWriter = null, deletionDispatch = null, modContinuity = null, groupChannelRoot = null } = {}) {
-  const discoveredAll = await discoverMods({ runtimeRoot, logger });
+export async function loadMods({ runtimeRoot, logger = console, executionProviders = null, replaceExecutionProviders = false, operationHolds = null, resolveAgentRuntime = null, resolveAgentWorkspaceRoot = null, capabilityFetch = fetch, capabilityTimeoutMs, modelCapabilityTimeoutMs, activationTimeoutMs, routeTimeoutMs, cleanupTimeoutMs, systemProcessWatchdogGraceMs, scheduledJobScheduler = null, externalTurnDispatcher = null, generationDispatcher = null, conversationService = null, minionDispatcher = null, stores = null, runtimeDiagnostics = null, activeAgentRuns = null, groupChannelRuns = null, pendingHttpRuns = null, modManagement = null, coreApi = null, modAuthority = null, onlyModIds = null, discoveredMods = null, signal = null, modStoreFactory = null, enabledModIds = null, modCatalogWriter = null, deletionDispatch = null, modContinuity = null, groupChannelRoot = null } = {}) {
+  const discoveredAll = discoveredMods ?? await discoverMods({ runtimeRoot, logger });
   const selectedIds = onlyModIds ? new Set(onlyModIds) : null;
   const discovered = selectedIds ? discoveredAll.filter((mod) => selectedIds.has(mod.id)) : discoveredAll;
   if (typeof enabledModIds !== 'function' || typeof modStoreFactory !== 'function' || typeof modCatalogWriter !== 'function') throw new Error('postgres_mod_dependencies_required');
@@ -268,6 +273,7 @@ export async function loadMods({ runtimeRoot, logger = console, executionProvide
     }
   }
   for (const mod of discovered) {
+    if (signal?.aborted) break;
     if (mod.status === 'failed') {
       emitModEvent(logger, 'mod_activation_skipped', { modId: modLogIdentity(mod), reason: 'manifest_invalid' }, 'warn');
       loaded.push(mod); continue;
@@ -287,15 +293,27 @@ export async function loadMods({ runtimeRoot, logger = console, executionProvide
       // its controller through the normal API without another lifecycle commit.
       let providerPublicationPending = replaceExecutionProviders;
       let publishScheduledCallbacks = null, unpublishScheduledCallbacks = null;
+      let uiAssets = null;
+      if (Object.keys(mod.ui || {}).length) {
+        try { uiAssets = await snapshotModUi(mod, { signal }); }
+        catch (error) {
+          signal?.throwIfAborted();
+          const code = ['mod_ui_snapshot_limit', 'mod_ui_snapshot_changed'].includes(error?.message) ? error.message : 'mod_ui_snapshot_failed';
+          emitModEvent(logger, 'mod_ui_assets_unavailable', { modId: modLogIdentity(mod), errorCode: code }, 'warn');
+        }
+      }
+      signal?.throwIfAborted();
       if (mod.server) {
         const declaredCapabilities = mod.systemCapabilities || [];
         const grants = modAuthority ? (await modAuthority.read(mod.id)).grants : [];
+        signal?.throwIfAborted();
         const effectiveCapabilities = declaredCapabilities.filter(capability => grants.includes(capability));
         const systemCapability = effectiveCapabilities.includes('execution-provider-v1') ? 'execution-provider-v1' : null;
         let unregisterController = null;
         store = await modStoreFactory(mod.id);
+        signal?.throwIfAborted();
         host = startModHost({
-          mod: { ...mod, systemCapabilities: effectiveCapabilities }, store, logger, deferRuntimeLogging: true, systemCapability, modAuthority, capabilities: resolveAgentRuntime ? createModCapabilities({ resolveAgentRuntime, resolveAgentWorkspaceRoot, groupChannelRoot, fetchImpl: capabilityFetch, ownerModId: mod.id, scheduledJobScheduler, externalTurnDispatcher, generationDispatcher, conversationService, minionDispatcher, stores, modStore: store, runtimeDiagnostics, activeAgentRuns, groupChannelRuns, pendingHttpRuns, modAuthority, modContinuity,
+          mod: { ...mod, systemCapabilities: effectiveCapabilities }, store, logger, deferRuntimeLogging: true, systemCapability, modAuthority, operationHolds, capabilities: resolveAgentRuntime ? createModCapabilities({ callingThreadEnabled: effectiveCapabilities.includes('calling-thread-v1'), resolveAgentRuntime, resolveAgentWorkspaceRoot, groupChannelRoot, fetchImpl: capabilityFetch, ownerModId: mod.id, scheduledJobScheduler, externalTurnDispatcher, generationDispatcher, conversationService, minionDispatcher, stores, modStore: store, runtimeDiagnostics, activeAgentRuns, groupChannelRuns, pendingHttpRuns, modAuthority, modContinuity,
             isContinuityAvailable: () => continuityPublished && mod.status === 'loaded' && host?.isAvailable(),
             modManagement: effectiveCapabilities.includes('mod-management-v1') ? modManagement : null, coreApi: effectiveCapabilities.includes('core-api-v1') ? coreApi : null,
             // Shared-context pin reads use the same Task Board store lifecycle.
@@ -316,10 +334,12 @@ export async function loadMods({ runtimeRoot, logger = console, executionProvide
             unpublishModTools(mod);
             unpublishModAgentProvider(mod);
             mod.status = 'failed';
+            mod.uiAssets = null;
             mod.error = code;
           },
         });
         const activation = await host.activated;
+        signal?.throwIfAborted();
         const descriptions = activation;
         if (activation.scheduledCallbacks?.length && !scheduledJobScheduler) throw new Error('scheduled_job_scheduler_unavailable');
         if (typeof scheduledJobScheduler?.prepareModCallbacks === 'function') {
@@ -327,7 +347,9 @@ export async function loadMods({ runtimeRoot, logger = console, executionProvide
         }
         mod.agentContextSupported = activation.agentContextSupported;
         mod.agentDeletedSupported = activation.agentDeletedSupported === true;
+        mod.projectActivitySupported = activation.projectActivitySupported;
         mod.sharedContextSupported = activation.sharedContextSupported;
+        mod.sharedContextParticipantTags = activation.sharedContextParticipantTags;
         mod.diagnosticsSupported = activation.diagnosticsSupported;
         mod.secretReferencePageSchemes = activation.secretReferencePageSchemes || [];
         mod.secretReferenceSchemes = activation.secretReferenceSchemes || [];
@@ -355,7 +377,7 @@ export async function loadMods({ runtimeRoot, logger = console, executionProvide
           return { method, path: routePath, ...compileRoute(routePath), handler: (request) => host.invoke(routeId, request) };
         });
       }
-      Object.assign(mod, { routes, store, lifecycleCleanup: host ? () => { unpublishScheduledCallbacks?.(); return host.close(); } : null, host, status: 'loaded' });
+      Object.assign(mod, { routes, store, uiAssets, lifecycleCleanup: host ? () => { unpublishScheduledCallbacks?.(); return host.close(); } : null, host, status: 'loaded' });
       // The transition coordinator calls this only after replacement catalog
       // persistence succeeds; failed staged hosts cannot displace a live owner.
       mod.commitProviderReplacement = ({ deferAgentProvider = false } = {}) => {
@@ -391,11 +413,12 @@ export async function loadMods({ runtimeRoot, logger = console, executionProvide
         try { await store.close(); }
         catch { emitModEvent(logger, 'mod_cleanup_failed', { modId: modLogIdentity(mod), errorCode: 'mod_store_cleanup_failed' }, 'warn'); }
       }
+      if (signal?.aborted) break;
       // Only Core-owned codes are operational metadata; exception messages can
       // contain secrets, SQL, paths, or arbitrary mod-controlled text.
       const candidate = String(error?.code || error?.message || '').split(':')[0];
       emitModEvent(logger, 'mod_activation_failed', { modId: modLogIdentity(mod), errorCode: ACTIVATION_LOG_CODES.has(candidate) ? candidate : 'mod_activation_failed', ...(host?.exitDetails || {}), ...(host ? { output: host.outputDiagnostics() } : {}) }, 'error');
-      loaded.push({ ...mod, routes: [], store: null, host: null, status: 'failed', error: ACTIVATION_LOG_CODES.has(candidate) ? candidate : 'mod_activation_failed', diagnostic: boundaryDiagnostic(error, 'activation') });
+      loaded.push({ ...mod, routes: [], store: null, host: null, uiAssets: null, status: 'failed', error: ACTIVATION_LOG_CODES.has(candidate) ? candidate : 'mod_activation_failed', diagnostic: boundaryDiagnostic(error, 'activation') });
     }
   }
   if (deletionDispatch) loaded.deletionDispatch = deletionDispatch;
@@ -406,6 +429,13 @@ export async function loadMods({ runtimeRoot, logger = console, executionProvide
 export function modCatalog(mods = []) {
   return mods.map((mod) => {
     const active = mod.status !== 'failed' && mod.status !== 'disabled';
+    const ui = {};
+    if (mod.status === 'loaded' && mod.uiAssets) {
+      for (const [slot, { relative }] of Object.entries(mod.ui)) {
+        const url = mod.uiAssets.url(relative);
+        if (url) ui[`${slot}Url`] = url;
+      }
+    }
     return {
       id: mod.id,
       name: mod.name,
@@ -414,15 +444,18 @@ export function modCatalog(mods = []) {
       ...(mod.status !== 'failed' && mod.manifest?.version ? { version: String(mod.manifest.version) } : {}),
       ...(mod.status !== 'failed' && mod.manifest?.system === true ? { system: true, systemCapabilities: [...(mod.systemCapabilities || [])] } : {}),
       ...(active && Object.keys(mod.contributions || {}).length ? { contributions: { ...mod.contributions } } : {}),
-      ...(active && Object.keys(mod.ui || {}).length ? { ui: { ...(mod.ui.control ? { controlUrl: mod.ui.control.url } : {}), ...(mod.ui.settings ? { settingsUrl: mod.ui.settings.url } : {}), ...(mod.ui.archive ? { archiveUrl: mod.ui.archive.url } : {}) } } : {}),
+      ...(Object.keys(ui).length ? { ui } : {}),
     };
   });
 }
 
-async function sendAsset(res, filePath) {
-  const content = await fs.readFile(filePath);
-  res.writeHead(200, { 'content-type': MIME[path.extname(filePath).toLowerCase()] || 'application/octet-stream', 'content-length': content.length, 'cache-control': 'no-cache' });
+function sendAsset(res, relative, content) {
+  res.writeHead(200, { 'content-type': MIME[path.extname(relative).toLowerCase()] || 'application/octet-stream', 'content-length': content.length, 'cache-control': 'no-store' });
   res.end(content);
+}
+function sendMissingModAsset(res, sendJson) {
+  res.setHeader?.('cache-control', 'no-store');
+  sendJson(res, 404, { ok: false, error: 'mod_asset_not_found' });
 }
 function serializableHeaders(headers = {}) {
   const output = {};
@@ -447,13 +480,34 @@ export function createModRoute({ board = null, mods = [], getMods = null, readJs
   return async function handleModRoute({ req, res, url } = {}) {
     const activeMods = currentMods();
     const byId = new Map(activeMods.map((mod) => [mod.id, mod]));
-    if (req.method === 'GET' && url.pathname === '/api/mods') { sendJson(res, 200, { ok: true, mods: modCatalog(activeMods) }); return true; }
+    if (req.method === 'GET' && url.pathname === '/api/mods') {
+      res.setHeader?.('cache-control', 'no-store');
+      sendJson(res, 200, { ok: true, mods: modCatalog(activeMods) });
+      return true;
+    }
     const match = url.pathname.match(/^\/api\/mods\/([^/]+)(?:\/(.*))?$/);
     if (!match) return false;
-    const id = decodeURIComponent(match[1]);
+    let id, parts;
+    try {
+      id = decodeURIComponent(match[1]);
+      parts = (match[2] || '').split('/').map(decodeURIComponent);
+    } catch {
+      sendJson(res, 404, { ok: false, error: 'mod_route_not_found' });
+      return true;
+    }
     const mod = byId.get(id);
+    if (parts[0] === MOD_UI_PATH_SEGMENT) {
+      const [, generation, ...assetParts] = parts;
+      const valid = assetParts.length && assetParts.every(part => part && part !== '.' && part !== '..' && !/[/\\\0]/.test(part));
+      const relative = assetParts.join('/');
+      const assets = mod?.status === 'loaded' ? mod.uiAssets : null;
+      const content = req.method === 'GET' && valid && assets && assets.generation === generation ? assets.read(relative) : null;
+      if (content) sendAsset(res, relative, content);
+      else sendMissingModAsset(res, sendJson);
+      return true;
+    }
     if (!mod || mod.status !== 'loaded') { sendJson(res, 404, { ok: false, error: 'mod_not_found' }); return true; }
-    const relative = (match[2] || '').split('/').filter(Boolean).map(decodeURIComponent).join('/');
+    const relative = parts.filter(Boolean).join('/');
     // Core-owned control transport. HTTP is operator authority; hosted Mods use
     // their owner-bound capability. Never let an agent's Core API grant choose
     // another installed Mod's fictional conversation namespace.
@@ -472,14 +526,11 @@ export function createModRoute({ board = null, mods = [], getMods = null, readJs
       }
       return true;
     }
-    if (req.method === 'GET' && relative) {
-      const filePath = inside(mod.root, relative);
-      const uiRoots = [...new Set([mod.ui.control?.filePath, mod.ui.settings?.filePath, mod.ui.archive?.filePath].filter(Boolean).map((entry) => path.dirname(entry)))];
-      const isUiAsset = uiRoots.some((root) => { const rel = path.relative(root, filePath); return rel && !rel.startsWith('..') && !path.isAbsolute(rel); });
-      if (isUiAsset) {
-        try { await sendAsset(res, filePath); } catch (error) { if (error?.code === 'ENOENT') sendJson(res, 404, { ok: false, error: 'mod_asset_not_found' }); else throw error; }
-        return true;
-      }
+    // Legacy static URLs carry no generation, even when ?v= is present. A
+    // pre-migration tab must reload its catalog rather than import newer bytes.
+    if (req.method === 'GET' && relative && isLegacyModUiPath(modUiRoots(mod.ui || {}), relative)) {
+      sendMissingModAsset(res, sendJson);
+      return true;
     }
     const routePath = relative ? `/${relative}` : '';
     let route = null; let params = null;
@@ -491,10 +542,20 @@ export function createModRoute({ board = null, mods = [], getMods = null, readJs
     if (!route) { sendJson(res, 404, { ok: false, error: 'mod_route_not_found' }); return true; }
     try {
       const body = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method) ? await readJsonBody(req) : null;
-      const invoke = () => route.handler({ auth: Object.freeze({ enabled: req.burrowVerifiedAuth?.enabled === true, authenticated: req.burrowVerifiedAuth?.authenticated === true }), body, query: Object.fromEntries(url.searchParams), params, method: req.method, path: routePath, headers: Object.fromEntries(Object.entries(serializableHeaders(req.headers)).filter(([key]) => !['authorization', 'cookie', 'proxy-authorization', 'x-api-key'].includes(key.toLowerCase()))) });
-      const contextSave = mod.contributions?.taskBoard?.projectContext === true &&
-        req.method === 'POST' && routePath === '/operator' && body?.action === 'configure';
-      const result = contextSave ? await configureProjectContext({ req, owner: id, body, board, invoke }) : await invoke();
+      const contextWrite = mod.contributions?.taskBoard?.projectContext === true &&
+        projectContextWrite(projectContextRoute(mod.manifest?.contributions?.taskBoard ?? mod.contributions.taskBoard), req.method, routePath, body);
+      const invoke = () => route.handler({
+        auth: Object.freeze({
+          enabled: req.burrowVerifiedAuth?.enabled === true,
+          authenticated: req.burrowVerifiedAuth?.authenticated === true,
+          ...(contextWrite?.skillAssignments !== undefined ? { projectSkillAssignments: true } : {}),
+          ...(contextWrite?.revoke ? { projectContextReset: true } : {}),
+        }),
+        body, query: Object.fromEntries(url.searchParams), params, method: req.method, path: routePath,
+        headers: Object.fromEntries(Object.entries(serializableHeaders(req.headers)).filter(([key]) =>
+          !['authorization', 'cookie', 'proxy-authorization', 'x-api-key'].includes(key.toLowerCase()))),
+      });
+      const result = contextWrite ? await configureProjectContext({ req, owner: id, body, board, invoke, ...contextWrite }) : await invoke();
       sendModResult(res, sendJson, result);
     } catch (error) {
       const code = String(error?.code || '');

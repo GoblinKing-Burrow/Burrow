@@ -2,8 +2,8 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Burrow API",
-    "version": "2026.12.07",
-    "description": "Stable Burrow REST surface, contract 2026.12.07. See docs/api.md for the Agent Rules migration and earlier contract changes. This is a contract layer over the existing implementation; streaming and provider-specific event protocols remain documented separately. Model discovery can enrich provider/model ID matches from a cached models.dev catalog; Azure training-date suffixes are removed before exact model lookup. Provider metadata and manual overrides take precedence; catalog failure preserves unknown/existing metadata. Enriched model objects may expose capabilityProvenance {source, snapshotAt, matchedProvider, matchedModel}, discoveredContextWindow, optional contextWindowOverride, and effective contextWindow. No provider credentials or private deployment data are sent to models.dev."
+    "version": "2026.12.15",
+    "description": "Stable Burrow REST surface, contract 2026.12.15. See docs/api.md for the group session migration and earlier contract changes. This is a contract layer over the existing implementation; streaming and provider-specific event protocols remain documented separately. Model discovery can enrich provider/model ID matches from a cached models.dev catalog; Azure training-date suffixes are removed before exact model lookup. Provider metadata and manual overrides take precedence; catalog failure preserves unknown/existing metadata. Enriched model objects may expose capabilityProvenance {source, snapshotAt, matchedProvider, matchedModel}, discoveredContextWindow, optional contextWindowOverride, and effective contextWindow. No provider credentials or private deployment data are sent to models.dev."
   },
   "servers": [
     {
@@ -712,6 +712,13 @@
           },
           {
             "$ref": "#/components/parameters/Limit"
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -740,6 +747,19 @@
           },
           {
             "$ref": "#/components/parameters/Output"
+          },
+          {
+            "$ref": "#/components/parameters/AgentId"
+          },
+          {
+            "$ref": "#/components/parameters/SessionId"
+          },
+          {
+            "name": "workItemsCursor",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -1568,8 +1588,33 @@
           },
           "404": {
             "$ref": "#/components/responses/ErrorResponse"
+          },
+          "409": {
+            "description": "group_session_changed: refresh room detail; do not retry automatically.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "ok",
+                    "error"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "type": "boolean",
+                      "const": false
+                    },
+                    "error": {
+                      "type": "string",
+                      "const": "group_session_changed"
+                    }
+                  }
+                }
+              }
+            }
           }
-        }
+        },
+        "description": "Send the generation from room detail. Omission is compatible only before the first reset. On conflict reload without replaying."
       }
     },
     "/api/group-channels/{channelId}/runs/{runId}/cancel": {
@@ -3393,7 +3438,7 @@
             }
           }
         ],
-        "description": "Optional prerequisite in this project. Null removes the link; omission on update preserves it. Does not change task status. Optional metadataPatch maps namespace objects to changed fields, merged under the task lock. Field values replace rather than recursively merge; null is stored. Do not combine with metadata or patch Core attribution and terminal fields."
+        "description": "Optional prerequisite in this project. On a same-project PATCH, omission preserves the link, null clears it, and a valid ID replaces it. A project transfer atomically clears the moved task’s old prerequisite and all old-project links pointing to it. Omission or null leaves it without a prerequisite; a valid destination-project ID installs a new one. An invalid prerequisite rejects the entire PATCH. No status changes automatically. Optional metadataPatch maps namespace objects to changed fields, merged under the task lock. Field values replace rather than recursively merge; null is stored. Do not combine with metadata or patch Core attribution and terminal fields."
       },
       "delete": {
         "tags": [
@@ -4626,6 +4671,30 @@
                           },
                           "service": {
                             "type": "string"
+                          },
+                          "unavailableMetadata": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                              "username": {
+                                "type": "string",
+                                "enum": [
+                                  "over_budget"
+                                ]
+                              },
+                              "url": {
+                                "type": "string",
+                                "enum": [
+                                  "over_budget"
+                                ]
+                              },
+                              "service": {
+                                "type": "string",
+                                "enum": [
+                                  "over_budget"
+                                ]
+                              }
+                            }
                           }
                         }
                       }
@@ -8642,7 +8711,7 @@
                   "properties": {
                     "promoteDreamsToMemory": {
                       "type": "boolean",
-                      "default": true
+                      "default": false
                     }
                   }
                 }
@@ -8673,7 +8742,7 @@
                   "properties": {
                     "promoteDreamsToMemory": {
                       "type": "boolean",
-                      "default": true
+                      "default": false
                     }
                   }
                 }
@@ -9232,6 +9301,261 @@
             "$ref": "#/components/responses/ErrorResponse"
           },
           "500": {
+            "$ref": "#/components/responses/ErrorResponse"
+          }
+        }
+      }
+    },
+    "/api/agents/{agentId}/reference-sheets": {
+      "get": {
+        "operationId": "listAgentReferenceSheets",
+        "summary": "list Agent Reference Sheets",
+        "tags": [
+          "Settings"
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/PathAgentId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current reference library",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentReferenceLibrary"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/ErrorResponse"
+          },
+          "404": {
+            "$ref": "#/components/responses/ErrorResponse"
+          }
+        }
+      },
+      "post": {
+        "operationId": "addAgentReferenceSheet",
+        "summary": "add Agent Reference Sheet",
+        "tags": [
+          "Settings"
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/PathAgentId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AgentReferenceSheetUpload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Current reference library",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentReferenceLibrary"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/ErrorResponse"
+          },
+          "404": {
+            "$ref": "#/components/responses/ErrorResponse"
+          }
+        }
+      }
+    },
+    "/api/agents/{agentId}/reference-sheets/defaults": {
+      "put": {
+        "operationId": "setAgentReferenceSheetDefaults",
+        "summary": "set Agent Reference Sheet Defaults",
+        "tags": [
+          "Settings"
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/PathAgentId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AgentReferenceSheetDefaults"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Current reference library",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentReferenceLibrary"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/ErrorResponse"
+          },
+          "404": {
+            "$ref": "#/components/responses/ErrorResponse"
+          }
+        }
+      }
+    },
+    "/api/agents/{agentId}/reference-sheets/{sheetId}": {
+      "patch": {
+        "operationId": "editAgentReferenceSheet",
+        "summary": "edit Agent Reference Sheet",
+        "tags": [
+          "Settings"
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/PathAgentId"
+          },
+          {
+            "name": "sheetId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AgentReferenceSheetEdit"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Current reference library",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentReferenceLibrary"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/ErrorResponse"
+          },
+          "404": {
+            "$ref": "#/components/responses/ErrorResponse"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "deleteAgentReferenceSheet",
+        "summary": "delete Agent Reference Sheet",
+        "tags": [
+          "Settings"
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/PathAgentId"
+          },
+          {
+            "name": "sheetId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current reference library",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentReferenceLibrary"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/ErrorResponse"
+          },
+          "404": {
+            "$ref": "#/components/responses/ErrorResponse"
+          }
+        }
+      }
+    },
+    "/api/agents/{agentId}/reference-sheets/{sheetId}/content": {
+      "get": {
+        "operationId": "getAgentReferenceSheetContent",
+        "summary": "get Agent Reference Sheet Content",
+        "tags": [
+          "Settings"
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/PathAgentId"
+          },
+          {
+            "name": "sheetId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Original image bytes",
+            "content": {
+              "image/png": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "image/jpeg": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "image/webp": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/ErrorResponse"
+          },
+          "404": {
             "$ref": "#/components/responses/ErrorResponse"
           }
         }
@@ -10428,6 +10752,14 @@
               "minimum": 1,
               "maximum": 500
             }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Use nextCursor to inspect older pending or failed events. Refresh from the beginning for newly pending events."
           }
         ],
         "responses": {
@@ -10489,6 +10821,15 @@
                           }
                         }
                       }
+                    },
+                    "hasMore": {
+                      "type": "boolean"
+                    },
+                    "nextCursor": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
                     }
                   }
                 }
@@ -12260,6 +12601,193 @@
           }
         }
       }
+    },
+    "/api/agents/{agentId}/reference-sheets/portrait": {
+      "put": {
+        "operationId": "setAgentReferenceSheetPortrait",
+        "summary": "set Agent Reference Sheet Portrait",
+        "tags": [
+          "Settings"
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/PathAgentId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AgentReferenceSheetPortrait"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Current reference library",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentReferenceLibrary"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/ErrorResponse"
+          },
+          "404": {
+            "$ref": "#/components/responses/ErrorResponse"
+          }
+        }
+      }
+    },
+    "/api/forge/jobs/{id}/references/{index}": {
+      "get": {
+        "tags": [
+          "Forge"
+        ],
+        "summary": "getForgeReferencePreview",
+        "operationId": "getForgeReferencePreview",
+        "description": "Operator-only original reference image by zero-based input position. Unavailable, changed or private sources return 404. Never dispatches generation.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "index",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Original reference bytes (private, no-store)",
+            "content": {
+              "image/png": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "image/jpeg": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "image/webp": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/ErrorResponse"
+          },
+          "401": {
+            "$ref": "#/components/responses/ErrorResponse"
+          },
+          "403": {
+            "$ref": "#/components/responses/ErrorResponse"
+          },
+          "404": {
+            "$ref": "#/components/responses/ErrorResponse"
+          },
+          "409": {
+            "$ref": "#/components/responses/ErrorResponse"
+          },
+          "500": {
+            "$ref": "#/components/responses/ErrorResponse"
+          }
+        }
+      }
+    },
+    "/api/group-channels/{channelId}/reset": {
+      "post": {
+        "tags": [
+          "Group channels"
+        ],
+        "summary": "Archive the shared transcript and start a fresh session for all participants",
+        "description": "Preserves room identity, participants and settings. Cancels prior runs and isolates late replies. Returns current room detail.",
+        "operationId": "resetGroupChannel",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/PathChannelId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "expectedGeneration"
+                ],
+                "properties": {
+                  "expectedGeneration": {
+                    "type": "string",
+                    "description": "Opaque room session token from channel.generation. Initially \"0\"."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Room history and current participant runs with fresh process-local Persistent Mode snapshots.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PersistentGroupChannelDetail"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/ErrorResponse"
+          },
+          "409": {
+            "description": "group_session_changed: refresh room detail; do not retry automatically.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "ok",
+                    "error"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "type": "boolean",
+                      "const": false
+                    },
+                    "error": {
+                      "type": "string",
+                      "const": "group_session_changed"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -12786,6 +13314,11 @@
                     "type": "object",
                     "additionalProperties": true
                   }
+                },
+                "expectedGeneration": {
+                  "type": "string",
+                  "description": "Opaque room session token from channel.generation. Initially \"0\".",
+                  "default": "0"
                 }
               },
               "additionalProperties": false,
@@ -14010,7 +14543,7 @@
           },
           "attachments": {
             "type": "array",
-            "description": "Inline attachments. Burrow persists each accepted payload beneath the owning agent workspace at artifacts/attachments and records its artifact path in session metadata. Image attachments are sent as multimodal input only when the selected model supports image input. All other attachment types are decoded and included as bounded text; PDF, office, audio, video, archive, and other binary formats are not natively parsed. Attachment artifacts are cleaned after 30 days.",
+            "description": "Inline attachments. Burrow persists each accepted payload beneath the owning agent workspace at artifacts/attachments and records its artifact path in session metadata. Image attachments are sent as multimodal input only when the selected model supports image input. All other attachment types are decoded and included as text without an independent default section clamp; PDF, office, audio, video, archive, and other binary formats are not natively parsed. Attachment artifacts are cleaned after 30 days.",
             "maxItems": 32,
             "items": {
               "$ref": "#/components/schemas/ChatAttachment"
@@ -14176,7 +14709,7 @@
           },
           "content": {
             "type": "string",
-            "description": "Inline text or data URL. Non-image content is accepted up to 200000 characters before prompt budgeting. Image content is accepted up to 30000000 characters."
+            "description": "Inline text or data URL. The normalizer preserves non-image content beyond 200000 characters and limits each image to 30000000 UTF-16 code units. Transport and whole-request prompt limits still apply."
           }
         },
         "additionalProperties": false
@@ -14202,7 +14735,7 @@
           },
           "skillIds": {
             "type": "array",
-            "description": "Existing Settings skill IDs to associate with the project. Operator-owned: Core API callers are rejected with project_skills_operator_only. Omit to leave associations unchanged; [] clears them; duplicates are deduplicated and unknown IDs are rejected.",
+            "description": "Existing Settings skill IDs to associate with the project. Operator UI and authorized Full Core API requests can set these associations. Scoped API tokens are rejected with project_skills_operator_only. Omit to leave associations unchanged; [] clears them; duplicates are deduplicated and unknown IDs are rejected.",
             "items": {
               "type": "string",
               "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
@@ -14277,7 +14810,7 @@
               "null"
             ],
             "pattern": "^[A-Za-z0-9._-]{1,96}$",
-            "description": "Optional prerequisite in this project. Null removes the link; omission on update preserves it. Does not change task status."
+            "description": "Optional prerequisite in this project. On a same-project PATCH, omission preserves the link, null clears it, and a valid ID replaces it. A project transfer atomically clears the moved task’s old prerequisite and all old-project links pointing to it. Omission or null leaves it without a prerequisite; a valid destination-project ID installs a new one. An invalid prerequisite rejects the entire PATCH. No status changes automatically."
           }
         },
         "additionalProperties": false
@@ -14866,7 +15399,16 @@
             "type": "array",
             "items": {
               "type": "object",
-              "additionalProperties": true
+              "additionalProperties": true,
+              "required": [
+                "generation"
+              ],
+              "properties": {
+                "generation": {
+                  "type": "string",
+                  "description": "Opaque room session token from channel.generation. Initially \"0\"."
+                }
+              }
             }
           }
         },
@@ -15283,6 +15825,15 @@
               "type": "object",
               "additionalProperties": true
             }
+          },
+          "hasMore": {
+            "type": "boolean"
+          },
+          "nextCursor": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "additionalProperties": true
@@ -19171,7 +19722,17 @@
             "items": {
               "type": "string"
             },
-            "description": "Suggested sizes for the model. Custom dimensions are validated separately; this is not an exhaustive enum of every supported size."
+            "description": "Suggestions shared across output formats. Custom dimensions are validated separately."
+          },
+          "sizesByFormat": {
+            "type": "object",
+            "description": "Suggested sizes keyed by supported outputFormat. Not an exhaustive list of valid dimensions.",
+            "additionalProperties": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/ForgeImageSize"
+              }
+            }
           },
           "frameCount": {
             "$ref": "#/components/schemas/ForgeImageOptionBounds"
@@ -19587,7 +20148,7 @@
           },
           "agentReferenceImages": {
             "type": "array",
-            "description": "All registered agents with saved portraits, with agent name and portrait metadata only; attachmentId may be reopened with attachment_view.",
+            "description": "Ordered default sheets per agent or their legacy fallback; attachmentId may be reopened with attachment_view.",
             "items": {
               "$ref": "#/components/schemas/ForgeAgentReferenceImage"
             }
@@ -20399,6 +20960,74 @@
                 "type": "integer"
               }
             }
+          },
+          "inputs": {
+            "type": "object",
+            "required": [
+              "references"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "implicitSelection": {
+                "type": "boolean"
+              },
+              "imageOptions": {
+                "$ref": "#/components/schemas/ForgeImageOptions"
+              },
+              "videoOptions": {
+                "$ref": "#/components/schemas/ForgeVideoOptions"
+              },
+              "references": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "kind"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "type": "string",
+                      "enum": [
+                        "portrait",
+                        "sheet",
+                        "operator",
+                        "chat",
+                        "artifact",
+                        "private"
+                      ]
+                    },
+                    "name": {
+                      "type": "string"
+                    },
+                    "fileName": {
+                      "type": "string"
+                    },
+                    "sha256": {
+                      "type": "string"
+                    },
+                    "id": {
+                      "type": "string"
+                    },
+                    "agentId": {
+                      "type": "string"
+                    },
+                    "role": {
+                      "type": "string"
+                    },
+                    "customRole": {
+                      "type": "string"
+                    },
+                    "jobId": {
+                      "type": "string"
+                    },
+                    "artifactId": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
           }
         },
         "additionalProperties": false
@@ -20529,7 +21158,7 @@
         "properties": {
           "enabled": {
             "type": "boolean",
-            "default": true
+            "default": false
           },
           "quietDayDreams": {
             "type": "boolean",
@@ -20537,7 +21166,7 @@
           },
           "promoteToMemory": {
             "type": "boolean",
-            "default": true
+            "default": false
           },
           "cron": {
             "type": "string",
@@ -20611,7 +21240,7 @@
           },
           "enabled": {
             "type": "boolean",
-            "default": true
+            "default": false
           },
           "quietDayDreams": {
             "type": "boolean",
@@ -20619,7 +21248,7 @@
           },
           "promoteToMemory": {
             "type": "boolean",
-            "default": true
+            "default": false
           },
           "cron": {
             "type": "string",
@@ -24277,9 +24906,219 @@
         },
         "additionalProperties": true
       },
+      "AgentReferenceSheet": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "attachmentId": {
+            "type": "string"
+          },
+          "contentUrl": {
+            "type": "string"
+          },
+          "mimeType": {
+            "type": "string",
+            "enum": [
+              "image/png",
+              "image/jpeg",
+              "image/webp"
+            ]
+          },
+          "fileName": {
+            "type": "string"
+          },
+          "sizeBytes": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 20971520
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "role": {
+            "type": "string",
+            "enum": [
+              "look",
+              "colors",
+              "tattoos",
+              "custom"
+            ]
+          },
+          "customRole": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 80
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120
+          }
+        },
+        "required": [
+          "id",
+          "attachmentId",
+          "contentUrl",
+          "mimeType",
+          "fileName",
+          "sizeBytes",
+          "updatedAt",
+          "role",
+          "name",
+          "customRole"
+        ],
+        "additionalProperties": false
+      },
+      "AgentReferenceLibrary": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "const": true
+          },
+          "agentId": {
+            "type": "string"
+          },
+          "sheets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AgentReferenceSheet"
+            }
+          },
+          "defaultSheetIds": {
+            "type": "array",
+            "uniqueItems": true,
+            "items": {
+              "type": "string"
+            }
+          },
+          "legacyPortrait": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AgentReferenceImage"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "portraitSheetId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "ok",
+          "agentId",
+          "sheets",
+          "defaultSheetIds",
+          "legacyPortrait",
+          "portraitSheetId"
+        ],
+        "additionalProperties": false
+      },
+      "AgentReferenceSheetUpload": {
+        "type": "object",
+        "properties": {
+          "fileName": {
+            "type": "string",
+            "minLength": 1
+          },
+          "content": {
+            "type": "string",
+            "description": "Original PNG, JPEG or WebP as a base64 data URL; decoded limit 20 MiB. No downsampling."
+          },
+          "role": {
+            "type": "string",
+            "enum": [
+              "look",
+              "colors",
+              "tattoos",
+              "custom"
+            ]
+          },
+          "customRole": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 80
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120
+          }
+        },
+        "required": [
+          "fileName",
+          "content"
+        ],
+        "additionalProperties": false
+      },
+      "AgentReferenceSheetEdit": {
+        "type": "object",
+        "properties": {
+          "role": {
+            "type": "string",
+            "enum": [
+              "look",
+              "colors",
+              "tattoos",
+              "custom"
+            ]
+          },
+          "customRole": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 80
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120
+          }
+        },
+        "additionalProperties": false,
+        "minProperties": 1
+      },
+      "AgentReferenceSheetDefaults": {
+        "type": "object",
+        "properties": {
+          "defaultSheetIds": {
+            "type": "array",
+            "uniqueItems": true,
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "defaultSheetIds"
+        ],
+        "additionalProperties": false
+      },
       "AgentReferenceImage": {
         "type": "object",
         "properties": {
+          "role": {
+            "type": "string",
+            "enum": [
+              "look",
+              "colors",
+              "tattoos",
+              "custom"
+            ]
+          },
           "id": {
             "type": "string"
           },
@@ -24309,6 +25148,13 @@
           "updatedAt": {
             "type": "string",
             "format": "date-time"
+          },
+          "customRole": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 80
           }
         },
         "required": [
@@ -24415,6 +25261,15 @@
       "ForgeAgentReferenceImage": {
         "type": "object",
         "properties": {
+          "role": {
+            "type": "string",
+            "enum": [
+              "look",
+              "colors",
+              "tattoos",
+              "custom"
+            ]
+          },
           "agentId": {
             "type": "string"
           },
@@ -24450,6 +25305,13 @@
           "updatedAt": {
             "type": "string",
             "format": "date-time"
+          },
+          "customRole": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 80
           }
         },
         "required": [
@@ -25886,7 +26748,7 @@
           "null"
         ],
         "additionalProperties": false,
-        "description": "Video-only xAI settings; consult the selected model videoOptions workflow. Omitted/null/empty preserves provider defaults. Only explicitly supplied keys are persisted and sent. Workflow defaults to text-to-video without images or the catalog defaultReferenceWorkflow with images. Starting-frame animation inherits image aspect ratio and rejects explicit aspectRatio; subject references limit resolution/duration. Unsupported combinations are rejected before dispatch, never ignored.",
+        "description": "Video-only settings; consult the selected model videoOptions workflow. Only supplied keys are persisted. Venice requires duration and uses 5s when omitted. Workflow defaults to defaultWorkflow without images or the catalog defaultReferenceWorkflow with images. Starting-frame animation inherits image aspect ratio and rejects explicit aspectRatio; subject references limit resolution/duration. Unsupported combinations are rejected before dispatch, never ignored.",
         "properties": {
           "workflow": {
             "type": "string",
@@ -25899,7 +26761,7 @@
           "durationSeconds": {
             "type": "integer",
             "minimum": 1,
-            "maximum": 15
+            "maximum": 45
           },
           "aspectRatio": {
             "type": "string",
@@ -25970,12 +26832,12 @@
               },
               "max": {
                 "type": "integer",
-                "maximum": 15
+                "maximum": 45
               },
               "default": {
                 "type": "integer",
                 "minimum": 1,
-                "maximum": 15
+                "maximum": 45
               }
             }
           },
@@ -26049,7 +26911,7 @@
           "defaultReferenceWorkflow",
           "workflows"
         ],
-        "description": "Shared model/provider workflow contract for video controls and dispatch. Defaults describe the provider and are not injected into omitted requests. Image counts combine all portrait, Gallery, and chat selectors. Google video does not advertise these xAI-specific options.",
+        "description": "Shared model/provider workflow contract for video controls and dispatch. Venice uses the advertised default when required duration is omitted. Image counts combine all portrait, Gallery, and chat selectors. Google video does not advertise these options.",
         "properties": {
           "defaultWorkflow": {
             "type": "string",
@@ -28829,7 +29691,7 @@
           },
           "thoughtText": {
             "type": "string",
-            "description": "Public streamed thought event.delta text from durable deltas in sequence order. A different defined modelCall on any delta resets the text; only the last call remains. Empty when absent. Excludes private/encrypted provider reasoning; no truncation."
+            "description": "Public streamed thought event.delta text from durable deltas in sequence order. A different defined modelCall on any delta resets the text; only the last call remains. Empty when absent. Excludes private/encrypted provider reasoning; check thoughtSegments for public stream clipping."
           },
           "thoughtModelCall": {
             "type": [
@@ -28856,6 +29718,10 @@
                     "null"
                   ],
                   "minimum": 0
+                },
+                "thoughtPartial": {
+                  "type": "boolean",
+                  "description": "True only when the public thought stream lost content. Does not describe answer completeness."
                 },
                 "text": {
                   "type": "string"
@@ -29440,6 +30306,19 @@
                 }
               }
             }
+          },
+          "channel": {
+            "type": "object",
+            "additionalProperties": true,
+            "required": [
+              "generation"
+            ],
+            "properties": {
+              "generation": {
+                "type": "string",
+                "description": "Opaque room session token from channel.generation. Initially \"0\"."
+              }
+            }
           }
         }
       },
@@ -29679,6 +30558,21 @@
           },
           "decision": {
             "$ref": "#/components/schemas/OperatorDecision"
+          }
+        }
+      },
+      "AgentReferenceSheetPortrait": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "portraitSheetId"
+        ],
+        "properties": {
+          "portraitSheetId": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       }

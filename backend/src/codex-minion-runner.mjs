@@ -1,4 +1,4 @@
-import { reviewerInput } from './auditor-thread-evidence.mjs';
+import { reviewerInput } from './calling-thread-evidence.mjs';
 import { isAbsoluteRemotePath } from './remote-execution-path.mjs';
 import { createNativeMinionActivity, createNativeMinionTelemetry } from './native-minion-telemetry.mjs';
 import { diagnosticText, collectDiagnosticSecrets, cleanupFailure, attachDiagnostics } from './native-minion-diagnostics.mjs';
@@ -358,7 +358,7 @@ export async function runCodexMinion({ id, task, reviewerView, target, dataRoot,
   }
   await nativeTelemetry?.flush();
   await nativeActivity.flush();
-  if (client && !result.ok) attachDiagnostics(result, client.diagnostics.snapshot(),
+  if (client) attachDiagnostics(result, client.diagnostics.snapshot(),
     { includeInSummary: result.blockers[0] !== 'codex_cleanup_failed' });
   if (poolRecovery?.originalResult && !route) {
     result = { ...poolRecovery.originalResult, warnings: [...(poolRecovery.originalResult.warnings || []), 'codex_pool_alternate_unavailable'] };

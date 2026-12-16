@@ -347,6 +347,15 @@ it('projects durable thought text and call identity onto terminal turns in a fre
     if (input.operation === 'turns')
       return {
         items: [
+          ...[false, true].map((thoughtPartial) =>
+            turn({
+              id: `duplicate-${thoughtPartial}`,
+              runId: `run-${thoughtPartial}`,
+              status: 'succeeded',
+              answerText: 'Only once',
+              thoughtSegments: [{ text: 'Only once', modelCall: 1, thoughtPartial }],
+            }),
+          ),
           turn({
             id: 'done',
             runId: 'run-done',
@@ -381,6 +390,14 @@ it('projects durable thought text and call identity onto terminal turns in a fre
   await conversation.load();
   await conversation.sync();
   const projected = new Map(conversation.projected().map((item) => [item.id, item]));
+  expect(projected.get('duplicate-false')?.metadata?.progress).toBeUndefined();
+  expect(projected.get('duplicate-true')?.metadata?.progress?.items).toMatchObject([
+    { text: '', thoughtPartial: true },
+  ]);
+  for (const partial of [false, true])
+    expect(JSON.stringify(projected.get(`duplicate-${partial}`)).match(/Only once/g)).toHaveLength(
+      1,
+    );
   expect(projected.get('done')?.metadata?.progress).toEqual({
     status: 'complete',
     items: [
@@ -704,4 +721,30 @@ it('never rolls back a known reset or publishes projections bracketed by an olde
   expect(calls.filter(({ operation }) => operation === 'turns')).toHaveLength(1);
   expect(conversation.generation).toBe(2);
   expect(conversation.projected()).toEqual([]);
+});
+
+it('projects only an exact linked assistant suffix once without changing history', async () => {
+  const { illustrationTurns, withIllustrations } = await import('./transport');
+  const card = { id: 'image', speakerId: 'role', status: 'pending' as const, createdAt: 'now' };
+  const speech = {
+    id: 'a',
+    type: 'message' as const,
+    role: 'assistant' as const,
+    content: 'door!door!',
+  };
+  const history = [speech, { ...speech, id: 'b' }, { ...speech, id: 'u', role: 'user' as const }];
+  function display(afterTurnId?: string, displaySuffixToHide?: string) {
+    const cards = ['one', 'two'].map((id) => ({ ...card, id, afterTurnId, displaySuffixToHide }));
+    return withIllustrations(history, cards, illustrationTurns(cards))
+      .filter((item) => !item.id?.startsWith('illustration:'))
+      .map((item) => item.content);
+  }
+  expect(display('a', 'door!')).toEqual(['door!', 'door!door!', 'door!door!']);
+  const raw = Array(3).fill('door!door!');
+  expect(display('u', 'door!')).toEqual(raw);
+  expect(display(undefined, 'door!')).toEqual(raw);
+  expect(display('missing', 'door!')).toEqual(raw);
+  for (const suffix of [undefined, '', 'Door!', 'door', 'door! '])
+    expect(display('a', suffix)).toEqual(raw);
+  expect(history.map((item) => item.content)).toEqual(raw);
 });

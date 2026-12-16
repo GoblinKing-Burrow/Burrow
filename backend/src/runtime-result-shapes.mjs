@@ -1,3 +1,5 @@
+import { MAX_REMOTE_TARGET_ID } from './execution-host-identity.mjs';
+import { minionOmissions } from './minion-omissions.mjs';
 import { projectModelRecoveryMetadata } from './model-recovery-projection.mjs';
 import { sanitizeProviderMessage } from './model-failure.mjs';
 import { mcpAppActivity, mcpAppDescriptor } from './mcp-app-protocol.mjs';
@@ -195,7 +197,7 @@ export function summarizeToolResults(toolResults = []) {
     execution: toolResult.execution && typeof toolResult.execution === 'object' ? {
       kind: toolResult.execution.kind === 'remote' ? 'remote' : 'local',
       providerId: toolResult.execution.kind === 'remote' ? compactText(typeof toolResult.execution.providerId === 'string' ? toolResult.execution.providerId : '', 120) || null : undefined,
-      targetId: toolResult.execution.kind === 'remote' ? compactText(typeof toolResult.execution.targetId === 'string' ? toolResult.execution.targetId : '', 240) || null : undefined,
+      targetId: toolResult.execution.kind === 'remote' ? compactText(typeof toolResult.execution.targetId === 'string' ? toolResult.execution.targetId : '', MAX_REMOTE_TARGET_ID) || null : undefined,
       executionTargetId: typeof toolResult.execution.executionTargetId === 'string' ? compactText(toolResult.execution.executionTargetId, 240) : undefined,
       workspaceRoot: typeof toolResult.execution.workspaceRoot === 'string' ? compactText(toolResult.execution.workspaceRoot, 2_000) : undefined,
       parentRunId: compactText(typeof toolResult.execution.parentRunId === 'string' ? toolResult.execution.parentRunId : '', 240) || null,
@@ -306,6 +308,7 @@ export function summarizeToolResults(toolResults = []) {
     task: toolResult.task && typeof toolResult.task === 'object'
       ? { id: toolResult.task.id || null, projectId: toolResult.task.projectId || null, title: typeof toolResult.task.title === 'string' ? compactText(toolResult.task.title, 500) : null, status: toolResult.task.status || null, priority: toolResult.task.priority || null, prerequisiteTaskId: toolResult.task.prerequisiteTaskId ?? null, assignedAgentId: toolResult.task.assignedAgentId || null, updatedAt: toolResult.task.updatedAt || null }
       : undefined,
+    ...(toolResult.tool === 'shell_exec' && toolResult.outputReceipt ? { outputReceipt: toolResult.outputReceipt } : {}),
     stdout: typeof toolResult.stdout === 'string' ? compactText(toolResult.stdout, RECEIPT_TEXT_LIMITS.stdout) : undefined,
     artifactOutputComplete: typeof toolResult.artifactOutputComplete === 'boolean' ? toolResult.artifactOutputComplete : undefined,
     stdoutArtifactBytes: Number.isFinite(toolResult.stdoutArtifactBytes) ? toolResult.stdoutArtifactBytes : undefined,
@@ -336,6 +339,7 @@ export function summarizeToolResults(toolResults = []) {
     verificationCheck: toolResult.verificationCheck === true || undefined,
     verificationExecution: toolResult.verificationExecution,
     evidenceTraceDir: toolResult.evidenceTraceDir,
+    ...(toolResult.tool === 'spawn_subagent' ? minionOmissions(toolResult) : {}),
     omittedToolResults: toolResult.omittedToolResults,
     evidenceDelivery: Array.isArray(toolResult.evidence) ? evidenceDeliveryCounts(compactChildEvidence(toolResult), toolResult.evidenceDelivery?.originalCount ?? toolResult.evidence.length) : toolResult.evidenceDelivery,
     // Artifact paths are references to tool-owned raw output, not copies.

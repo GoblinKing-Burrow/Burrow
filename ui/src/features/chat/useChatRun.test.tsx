@@ -2,6 +2,8 @@ import { act, renderHook, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { api, type ToolActivityItem } from '../../app/api';
 import { streamChat } from './chatStream';
+import { conversationCacheInvalidated } from './chatConversationCache';
+import { conversationAccessRevoked } from './conversationLifecycle';
 import { trimStreamedAnswer, useChatRun } from './useChatRun';
 
 vi.mock('../../app/api', async (importOriginal) => ({
@@ -712,7 +714,16 @@ describe('FE-014 immediate acceptance', () => {
       void result.current.sendMessage('Duplicate', rejected);
       expect(accepted).not.toHaveBeenCalled();
     });
-    act(() => accept());
+    expect(result.current.activeRunForSelection?.submittedMessage).toMatchObject({
+      pendingTurn: { role: 'user', content: 'Accepted', runId: result.current.activeRunId },
+    });
+    expect(session.appendTurn).not.toHaveBeenCalled();
+    act(() => {
+      accept();
+      accept();
+    });
+    expect(session.appendTurn).toHaveBeenCalledOnce();
+    expect(result.current.activeRunForSelection?.submittedMessage).toBe('Accepted');
     expect(accepted).toHaveBeenCalledTimes(1);
     expect(settled).toBe(false);
     await act(async () => {
@@ -1487,6 +1498,57 @@ describe('UI01/UI02 interrupted-stream ownership', () => {
     );
   });
 
+  it('scopes an attachment-only pending bubble to its origin and drops it on rejection', async () => {
+    let reject!: (error: Error) => void;
+    streamChatMock.mockImplementation(
+      () =>
+        new Promise((_, failure) => {
+          reject = failure;
+        }),
+    );
+    const file = {
+      name: 'test.png',
+      size: 4,
+      type: 'image/png',
+      encoding: 'data-url',
+      content: 'data:image/png;base64,AAAA',
+    } as const;
+    const session = { ...createSession(), draft: '', attached: [file] };
+    const { result, rerender } = renderHook(
+      (sessionId: string) =>
+        useChatRun({
+          selectedAgentId: 'nigel',
+          selected: undefined,
+          savedProviders: [],
+          session: { ...session, sessionId },
+          setAgentActivity: vi.fn(),
+        }),
+      { initialProps: 'one' },
+    );
+    let completion!: Promise<void>;
+    act(() => {
+      completion = result.current.sendMessage();
+    });
+    const pending = result.current.activeRunForSelection;
+    expect(pending?.submittedMessage).toMatchObject({
+      pendingTurn: {
+        content: '',
+        metadata: { attachments: [{ name: file.name, preview: file.content }] },
+      },
+    });
+    rerender('two');
+    expect(result.current.activeRunForSelection).toBeNull();
+    rerender('one');
+    expect(result.current.activeRunForSelection).toBe(pending);
+    await act(async () => {
+      reject(new Error('HTTP 503'));
+      await completion;
+    });
+    expect(result.current.activeRunForSelection).toBeNull();
+    expect(session.appendTurn).not.toHaveBeenCalled();
+    expect(session.clearAttachment).not.toHaveBeenCalled();
+  });
+
   it('does not reconcile a request rejected before acceptance', async () => {
     streamChatMock.mockRejectedValue(new Error('HTTP 503'));
     const session = createSession();
@@ -1502,6 +1564,10 @@ describe('UI01/UI02 interrupted-stream ownership', () => {
     await act(async () => {
       await result.current.sendMessage();
     });
+    expect(result.current.activeRunForSelection).toBeNull();
+    expect(session.appendTurn).not.toHaveBeenCalled();
+    expect(session.clearAttachment).not.toHaveBeenCalled();
+    expect(session.setDraft).not.toHaveBeenCalled();
     expect(session.refreshConversation).not.toHaveBeenCalled();
     expect(session.reportError).toHaveBeenCalledWith(
       'Message failed: HTTP 503',
@@ -1605,3 +1671,54 @@ it('reports locally active agents across sessions without changing selected-sess
   expect(result.current.activeAgentIds).toEqual([]);
   expect(result.current.activeRunSessions).toEqual([]);
 });
+
+it.each(['room access', 'workspace invalidation'])(
+  'retires the direct stream on %s and ignores its late completion',
+  async (boundary) => {
+    let finish!: () => void;
+    streamChatMock.mockImplementation(
+      ({ onAccepted }) =>
+        new Promise((resolve) => {
+          onAccepted?.();
+          finish = () =>
+            resolve({
+              terminalType: 'run.completed',
+              finalResult: { answer: 'Old transcript' },
+            });
+        }),
+    );
+    const session = createSession();
+    const { result } = renderHook(() =>
+      useChatRun({
+        selectedAgentId: 'nigel',
+        selected: undefined,
+        savedProviders: [],
+        session,
+        setAgentActivity: vi.fn(),
+      }),
+    );
+    let sending!: Promise<void>;
+    act(() => {
+      sending = result.current.sendMessage();
+    });
+    expect(result.current.activeRunId).toBeTruthy();
+    expect(session.appendTurn).toHaveBeenCalledTimes(1);
+    act(() => {
+      window.dispatchEvent(
+        boundary === 'room access'
+          ? new CustomEvent(conversationAccessRevoked, {
+              detail: { agentId: 'nigel', sessionId: session.sessionId },
+            })
+          : new Event(conversationCacheInvalidated),
+      );
+    });
+    expect(streamChatMock.mock.calls[0][0].signal.aborted).toBe(true);
+    expect(result.current.activeRunId).toBe('');
+    await act(async () => {
+      finish();
+      await sending;
+    });
+    expect(session.appendTurn).toHaveBeenCalledTimes(1);
+    expect(session.refreshConversation).not.toHaveBeenCalled();
+  },
+);

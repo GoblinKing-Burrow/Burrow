@@ -28,7 +28,7 @@ function adminLifecycle(skill, overrides = {}) {
   return 'available';
 }
 
-async function findSkillBodies(skillsRoot) {
+async function findSkillBodies(skillsRoot, { managed = false } = {}) {
   const found = [];
   async function walk(dir) {
     let entries = [];
@@ -41,8 +41,13 @@ async function findSkillBodies(skillsRoot) {
     for (const entry of entries) {
       if (entry.name.startsWith('.')) continue;
       const absolutePath = path.join(dir, entry.name);
-      if (entry.isDirectory()) await walk(absolutePath);
-      else if (entry.isFile() && entry.name === 'SKILL.md') found.push(absolutePath);
+      // Only the declared top-level directory can register a managed skill.
+      // Nested SKILL.md assets must not claim other IDs (including Core IDs).
+      if (entry.isDirectory()) {
+        if (!managed || dir === skillsRoot) await walk(absolutePath);
+      } else if (entry.isFile() && entry.name === 'SKILL.md' && (!managed || dir !== skillsRoot)) {
+        found.push(absolutePath);
+      }
     }
   }
   await walk(skillsRoot);
@@ -53,7 +58,7 @@ async function findSkillBodies(skillsRoot) {
 
 async function loadOwnedSkillRoot({ skillsRoot, owner, overrides = {} } = {}) {
   const root = path.resolve(skillsRoot);
-  const bodies = await findSkillBodies(root);
+  const bodies = await findSkillBodies(root, { managed: owner.scope === 'managed' });
   const skills = [];
   for (const absolutePath of bodies) {
     // The directory name is the skill ID. No registry or routing metadata exists.
@@ -133,19 +138,31 @@ export async function loadEffectiveSkillCatalog({ workspaceRoot, agentId, agentR
   ]);
   let databaseSkills = [];
   if (skillStore) {
-    databaseSkills = (await skillStore.effective(resolvedAgentId)).map((skill) => ({
-      ...skill, priority: 0, path: skill.storage === 'filesystem' ? 'SKILL.md' : null, sourcePath: null, absolutePath: skill.storage === 'filesystem' && skill.installedPath ? path.join(skill.installedPath,'SKILL.md') : null,
-      sourceExists: true, owner: { scope: skill.global ? 'global' : 'agent', agentId: skill.global ? null : resolvedAgentId },
-      ownership: { scope: skill.storage || 'postgres', agentId: skill.global ? null : resolvedAgentId, contentOwner: skill.contentOwner, storage: skill.storage || 'postgres' },
-      portability: { memoryIndexable: true, memoryStoresBody: false },
-    }));
+    databaseSkills = (await skillStore.effective(resolvedAgentId))
+      .filter(skill => !(skill.id === 'burrow-runtime' && skill.contentOwner === 'bundled'))
+      .map((skill) => ({
+        ...skill,
+        ...(asArray(overrides.disabledSkillIds).includes(skill.id) ? { lifecycle: 'disabled', available: false } : {}),
+        priority: 0, path: skill.storage === 'filesystem' ? 'SKILL.md' : null, sourcePath: null,
+        absolutePath: skill.storage === 'filesystem' && skill.installedPath ? path.join(skill.installedPath,'SKILL.md') : null,
+        sourceExists: true, owner: { scope: skill.global && !skill.agentAssigned ? 'global' : 'agent', agentId: skill.global && !skill.agentAssigned ? null : resolvedAgentId },
+        ownership: { scope: skill.storage || 'postgres', agentId: skill.global && !skill.agentAssigned ? null : resolvedAgentId, contentOwner: skill.contentOwner, storage: skill.storage || 'postgres' },
+        portability: { memoryIndexable: true, memoryStoresBody: false },
+      }));
   }
-  // Managed IDs are authoritative and read-only. Ordinary agent/global skills keep
-  // their existing precedence for every ID not reserved by an active managed source.
-  const effective = new Map(databaseSkills.map((skill) => [skill.id, skill]));
-  for (const skill of globalSkills) effective.set(skill.id, skill);
-  for (const skill of agentSkills) effective.set(skill.id, skill);
+  // Only operator content can shadow managed instructions. Never elevate a
+  // Git/bundled row by assignment or a Mod by its declared name. Workspace
+  // files break ties within one scope; scope outranks storage.
+  const effective = new Map(databaseSkills.map(skill => [skill.id, skill]));
   for (const skill of managedSkills) effective.set(skill.id, skill);
+  for (const [scope, files] of [['global', globalSkills], ['agent', agentSkills]]) {
+    for (const skill of databaseSkills) {
+      if (skill.owner.scope === scope && skill.contentOwner === 'operator' && skill.available !== false) {
+        effective.set(skill.id, skill);
+      }
+    }
+    for (const skill of files) effective.set(skill.id, skill);
+  }
   const skills = [...effective.values()].sort((a, b) => String(a.id).localeCompare(String(b.id)));
   return {
     workspaceRoot: workspace,

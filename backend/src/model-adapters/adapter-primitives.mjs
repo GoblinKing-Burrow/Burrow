@@ -1,3 +1,4 @@
+import { MAX_REMOTE_TARGET_ID } from '../execution-host-identity.mjs';
 import { executionTargetDiscoveryHint } from '../operation-execution-context.mjs';
 import { projectModelRecoveryMetadata } from '../model-recovery-projection.mjs';
 import { sanitizeProviderMessage } from '../model-failure.mjs';
@@ -230,7 +231,7 @@ function nativeToolReceipt(result = {}) {
     receipt.execution = {
       ...(typeof execution.kind === 'string' ? { kind: execution.kind } : {}),
       ...(typeof execution.providerId === 'string' ? { providerId: truncatedNativeText(execution.providerId, 120) } : {}),
-      ...(typeof execution.targetId === 'string' ? { targetId: truncatedNativeText(execution.targetId, 240) } : {}),
+      ...(typeof execution.targetId === 'string' ? { targetId: truncatedNativeText(execution.targetId, MAX_REMOTE_TARGET_ID) } : {}),
       ...(typeof execution.executionTargetId === 'string' ? { executionTargetId: truncatedNativeText(execution.executionTargetId, 240) } : {}),
       ...(typeof execution.workspaceRoot === 'string' ? { workspaceRoot: truncatedNativeText(execution.workspaceRoot, 2_000) } : {}),
       ...(typeof execution.parentRunId === 'string' ? { parentRunId: truncatedNativeText(execution.parentRunId, 240) } : {}),
@@ -260,7 +261,7 @@ function nativeToolReceipt(result = {}) {
   // durable receipt summary. Provider-budget preparation owns any projection.
   const forgeFields = {
     forge_catalog: ['models', 'music', 'video', 'sourceAttachments', 'defaults', 'agentReferenceImage', 'agentReferenceImages', 'operatorReferenceImage'],
-    forge_create_job: ['job', 'replayed', 'attachments'],
+    forge_create_job: ['job', 'replayed', 'attachments', 'requestedImages', 'maxImages'],
     forge_list_jobs: ['jobs'],
     forge_inspect_job: ['job'],
     forge_attach_artifact: ['attachment'],
@@ -277,11 +278,17 @@ function nativeToolReceipt(result = {}) {
   // provider-native continuation can reason about the actual response rather
   // than a misleading transport-only { ok: true } receipt.
   if (result?.tool === 'mcp_call' && result?.output !== undefined) {
+    if (result.projectGuidance) receipt.projectGuidance = result.projectGuidance;
     receipt.output = typeof result.output === 'string' ? result.output : JSON.stringify(result.output);
     if (Array.isArray(result.protectedValues) && result.protectedValues.length) {
       receipt.protectedValues = result.protectedValues.map((item) => ({ ref: item?.ref || null, field: item?.field || null }));
       receipt.protectedValueGuidance = 'Protected values are available only by passing their protected:// reference through a later tool’s protectedBindings. Never place credentials in command text.';
     }
+  }
+  if (result?.tool === 'agent_send_message' && result.deliveredAt && result.senderAgentId === result.recipientAgentId) {
+    receipt.sourceSessionId = result.sourceSessionId;
+    receipt.targetSessionId = result.targetSessionId;
+    receipt.deliveredAt = result.deliveredAt;
   }
   // Agent-to-agent replies are a bounded, attributed result of this tool call.
   // Keep the actual reply visible to the initiating model on native provider
@@ -384,7 +391,7 @@ function nativeToolReceipt(result = {}) {
     files_edit: ['replaced', 'changedFiles'],
     files_patch: ['touchedFiles', 'changedFiles', 'sideEffectsApplied', 'failureClass', 'gitApplyExitCode'],
     files_inspect: ['exists', 'type', 'size', 'modifiedAt', 'symlinkTarget'],
-    shell_exec: ['artifactOutputComplete', 'stdoutArtifactBytes', 'stderrArtifactBytes', 'stdoutOriginalBytes', 'stderrOriginalBytes', 'stdoutCapturedBytes', 'stderrCapturedBytes', 'cwd', 'exitCode', 'signal', 'timedOut', 'cancelled', 'killed', 'stdoutTruncated', 'stderrTruncated', 'stdoutOriginalChars', 'stderrOriginalChars'],
+    shell_exec: ['outputReceipt', 'artifactOutputComplete', 'stdoutArtifactBytes', 'stderrArtifactBytes', 'stdoutOriginalBytes', 'stderrOriginalBytes', 'stdoutCapturedBytes', 'stderrCapturedBytes', 'cwd', 'exitCode', 'signal', 'timedOut', 'cancelled', 'killed', 'stdoutTruncated', 'stderrTruncated', 'stdoutOriginalChars', 'stderrOriginalChars'],
     git_status: ['exitCode'],
     git_diff: ['exitCode'],
     spawn_subagent: ['changedFiles', 'sideEffectsApplied', 'status', 'spawned', 'reused', 'evidence', 'blockers', 'verification', 'verificationTarget', 'childRun', 'target', 'childSessionId'],

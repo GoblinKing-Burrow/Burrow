@@ -12,7 +12,7 @@ import { createRuntimeTurnResult, assertRuntimeTurnContract } from './chat-runti
 import { normalizeExecutionPolicyInput } from './execution-policy.mjs';
 import { accumulateToolConsequences, summarizeToolResults } from './runtime-result-shapes.mjs';
 import { inspectRuntimeObject } from './runtime-heap-diagnostics.mjs';
-import { normalizeNativeToolCalls, normalizeProviderMessage, normalizeProviderMessages, replaceSharedContextMessages, replaceGroupChannelMessages } from './provider-messages.mjs';
+import { normalizeNativeToolCalls, normalizeProviderMessage, normalizeProviderMessages, replaceSharedContextMessages, replaceGroupChannelMessages, replaceTaskObjective } from './provider-messages.mjs';
 import './continuation-evidence.mjs';
 import { inspectionResultSummary, shouldFollowReadOnlyInspection, hasExecutedInspectionEvidence, hasExecutedReadFileEvidence, missingInspectionTargets, shouldForceInspectionEvidence, defaultInspectionFileList, runDefaultReadOnlyInspection, pendingInspectionFallback } from './inspection-evidence.mjs';
 import { CHAT_TOOL_HISTORY_LIMIT, CHAT_TOOL_RESULT_HISTORY_LIMIT, CHAT_TOOL_CALL_HISTORY_LIMIT, compactToolCalls, boundedToolArgumentValue, stableJson, fingerprint, toolPlanFingerprint, exactRepeatVerdict, loopReceiptText, appendBoundedChatHistory, appendBoundedMapEntry, compactPromptEvidenceResult, runtimeObservationFacts, materialEvidenceKeys, recordMaterialProgress, repeatedToolCallObservations, semanticInspectionObservations, logChatToolLoopHeapStage, normalizedToolOutcome } from './tool-loop-detection.mjs';
@@ -297,8 +297,11 @@ export async function runPlainModelTurn({
   let model = null;
   let recoveryAdapter = null;
   let modelCall = 0;
+  let thoughtPartial = false;
   let partialAnswerText = '';
+  let visibleAnswerText = '';
   let partialAnswerModelCall = null;
+  let streamedThoughts = [];
   // Defined outside the provider-call setup so failed/no-callback turns still
   // return a harmless null meter value.
   let latestContextUsage = null;
@@ -352,8 +355,9 @@ export async function runPlainModelTurn({
       ...modelRecoveryOptions,
       protectedValues: providerErrorSecrets(modelConfig || {}),
       beforeAttempt: beforeModelAttempt,
+      prepareAttempt: executionContext?.taskCheckout ? args => executionContext.taskCheckout.prepare(args, modelConfig) : null,
       beforeDispatchAttempt: () => !outputOnlyArtifact && executionContext?.sharedContextContinuation?.assertContinuityCurrent?.(),
-      onAttempt: () => { partialAnswerText = ''; partialAnswerModelCall = null; return ++modelCall; },
+      onAttempt: () => { visibleAnswerText = ''; partialAnswerText = ''; partialAnswerModelCall = null; return ++modelCall; },
     });
     outputOnlyArtifact = ['image', 'audio'].includes(adapter.outputKind);
     // Output-only generators are not conversational agents. Their paid request
@@ -395,13 +399,25 @@ export async function runPlainModelTurn({
       ? async (event) => callback({ ...event, modelCall: event.modelCall ?? modelCall })
       : null;
     const captureTextDelta = async (event) => {
-      if (partialAnswerModelCall !== event.modelCall) { partialAnswerText = ''; partialAnswerModelCall = event.modelCall; }
+      if (partialAnswerModelCall !== event.modelCall) { visibleAnswerText = ''; partialAnswerText = ''; partialAnswerModelCall = event.modelCall; }
       partialAnswerText += String(event.delta || '');
-      await onTextDelta?.(event);
+      const delivered = await onTextDelta?.(event);
+      if (delivered?.chatVisible === true) visibleAnswerText += String(event.delta || '');
+    };
+    const captureThoughtDelta = async (event) => {
+      const delivered = await onThoughtDelta?.(event);
+      if (delivered?.chatVisible === true && typeof event?.delta === 'string' && event.delta) {
+        const previous = streamedThoughts.at(-1);
+        if (previous?.modelCall === event.modelCall) previous.text += event.delta;
+        else streamedThoughts.push({ modelCall: event.modelCall, text: event.delta, ts: typeof event.ts === 'string' ? event.ts : new Date().toISOString() });
+      }
     };
     // Do not enable provider streaming for a previously nonstreaming request.
     const emitTextDelta = typeof onTextDelta === 'function' ? withModelCall(captureTextDelta) : null;
-    const emitThoughtDelta = withModelCall(onThoughtDelta);
+    const emitThoughtDelta = typeof onThoughtDelta === 'function' ? withModelCall(event => {
+      if (event.thoughtPartial === true) thoughtPartial = true;
+      return captureThoughtDelta(event);
+    }) : null;
     // Capture even without an external callback so the terminal receipt and
     // the active meter refer to the same latest physical request.
     const emitContextUsage = async (event) => {
@@ -590,6 +606,9 @@ export async function runPlainModelTurn({
         modelInput = { ...modelInput, prompt: null, messages: replaceGroupChannelMessages(modelInput.messages || [], groupMessages) };
         if (nativeTranscript) nativeTranscript = replaceGroupChannelMessages(nativeTranscript, groupMessages);
       }
+      const taskObjective = await executionContext?.taskCheckout?.refresh();
+      if (taskObjective?.length) modelInput = { ...modelInput, prompt: null,
+        messages: replaceTaskObjective(modelInput.messages || [{ role: 'user', content: modelInput.prompt || prompt.text }], taskObjective) };
       const sharedMessages = await executionContext?.sharedContextContinuation?.refresh();
       if (sharedMessages !== null && sharedMessages !== undefined) {
         modelInput = { ...modelInput, prompt: null, messages: replaceSharedContextMessages(modelInput.messages || [{ role: 'user', content: modelInput.prompt || prompt.text }], sharedMessages) };
@@ -637,7 +656,7 @@ export async function runPlainModelTurn({
             tools: continuationToolSchemas(),
             contextThreshold,
             pendingSteering,
-            sharedContextMessages: sharedMessages,
+            sharedContextMessages: sharedMessages, taskObjective,
           }, { adapter, signal: abortSignal, traceLogger })
         : null;
       if (!nativeContinuation) {
@@ -811,7 +830,7 @@ export async function runPlainModelTurn({
     metadata: { calledModel: true, modelUsage: model?.usage ?? null, ...(outputArtifacts.length ? { outputArtifacts } : {}), attachments: { images: modelInput.imageCount || 0, visionUsed: Boolean(modelInput.vision), visionFallback: Boolean(modelInput.fallback) }, chatToolLoop: { enabled: chatToolLoop.enabled, iterations: chatToolLoop.iterations.length, toolResults: chatToolLoop.toolResults.length, noProgress: Boolean(chatToolLoop.noProgress), loopWarnings: chatToolLoop.loopWarnings.length, terminal: chatToolLoop.terminal, semanticInspectionStalls: chatToolLoop.semanticInspectionStalls.length, omittedPromptEvidenceResults: chatToolLoop.omittedPromptEvidenceResults || 0 } },
   });
 
-  return { model, proposal, answerText, finishedByGroupReply: finishedByGroupReply && Boolean(model?.ok), finishedByWorkflowWait: finishedByWorkflowWait && Boolean(model?.ok), outputArtifacts, generatedArtifactSources, chatToolLoop, contextUsage: latestContextUsage || model?.contextUsage || null, runtime };
+  return { model, proposal, answerText, streamedAnswer: visibleAnswerText, streamedThoughts, ...(thoughtPartial ? { thoughtPartial: true } : {}), finishedByGroupReply: finishedByGroupReply && Boolean(model?.ok), finishedByWorkflowWait: finishedByWorkflowWait && Boolean(model?.ok), outputArtifacts, generatedArtifactSources, chatToolLoop, contextUsage: latestContextUsage || model?.contextUsage || null, runtime };
 }
 
 export const __test__ = Object.freeze({

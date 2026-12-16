@@ -889,6 +889,29 @@ it('keeps the decoded Forge image and distinct message rows mounted when loading
   }
 });
 
+it.each([
+  [{ expired: true }, 'Expired'],
+  [{ available: false }, 'Unavailable'],
+] as const)('suppresses retrieval for %o', (state, label) => {
+  const fetchMock = vi.spyOn(globalThis, 'fetch');
+  try {
+    const attachment = {
+      name: 'scene.png',
+      type: 'image/png',
+      artifactPath: 'scene.png',
+      preview: 'blob:old',
+      ...state,
+    };
+    show([message('', { attachments: [attachment] })], parent);
+    expect(screen.getByText(label)).toBeTruthy();
+    expect(screen.queryByLabelText('Download scene.png')).toBeNull();
+    expect(screen.queryByAltText('scene.png')).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+  } finally {
+    fetchMock.mockRestore();
+  }
+});
+
 it('still hides debug attachment turns and truly empty messages', () => {
   show(
     [
@@ -2067,6 +2090,13 @@ it('waits for the matching visible local submission before showing the live repl
   rerender(<ChatTranscript {...props} turns={[prior, prompt]} liveAnswer="Live answer" />);
   expect(screen.getByText('Live answer')).toBeTruthy();
 
+  const bubble = screen.getByText('Live answer').closest('.message-bubble');
+  const final = { ...prompt, role: 'assistant' as const, content: 'Live answer' };
+  for (const row of [final, { ...final, id: 'saved-answer' }]) {
+    rerender(<ChatTranscript {...props} isSending={false} turns={[prior, prompt, row]} />);
+    expect(screen.getByText('Live answer').closest('.message-bubble')).toBe(bubble);
+  }
+
   // Attachment-only sends still have an operator turn. Hidden commands and
   // background runs don't require one.
   rerender(<ChatTranscript {...props} turns={[]} submittedMessage="" />);
@@ -2134,4 +2164,100 @@ it('keeps saved follow-through outcomes visible without an answer or a tool rece
   expect(screen.getByText('Runner unavailable.')).toBeTruthy();
   expect(screen.queryByText('Not a recorded outcome')).toBeNull();
   expect(screen.queryByText('Other agent')).toBeNull();
+});
+
+it.each(['finishedByWorkflowWait', 'finishedByGroupReply'])(
+  'renders retained progress for %s without inventing an empty final-answer bubble',
+  (runId) => {
+    const { container } = show(
+      [
+        {
+          type: 'message',
+          role: 'assistant',
+          content: '',
+          runId,
+          metadata: {
+            chatResultVersion: 2,
+            terminalStatus: 'completed',
+            progress: {
+              status: 'complete',
+              items: [
+                {
+                  id: `${runId}:thought:2`,
+                  text: 'Visible completed progress',
+                  ts: '2026-12-07T03:00:02Z',
+                  modelCall: 2,
+                  status: 'complete',
+                },
+              ],
+            },
+          },
+        },
+      ],
+      parent,
+    );
+    expect(screen.getByText('Visible completed progress')).toBeTruthy();
+    expect(screen.getByText('Model call 2')).toBeTruthy();
+    expect(container.querySelectorAll('.run-progress')).toHaveLength(1);
+    expect(container.querySelector('.final-answer')).toBeNull();
+    expect(screen.queryByRole('alert')).toBeNull();
+  },
+);
+
+it('keeps completed empty assistant rows hidden when there is no renderable progress', () => {
+  const { container } = show(
+    [
+      {
+        type: 'message',
+        role: 'assistant',
+        content: '',
+        metadata: {
+          chatResultVersion: 2,
+          terminalStatus: 'completed',
+          progress: { status: 'complete', items: [] },
+        },
+      },
+    ],
+    parent,
+  );
+  expect(container.querySelector('.run-progress')).toBeNull();
+  expect(container.querySelector('.final-answer')).toBeNull();
+  expect(screen.queryByLabelText('Hatchet avatar')).toBeNull();
+});
+it('folds tall prompts and older replies without truncating message content', () => {
+  class Measure {
+    observe(node: Element) {
+      if (node.matches('.message-text')) this.callback([{ contentRect: { height: 600 } }]);
+    }
+    disconnect() {}
+    constructor(private callback: (entries: unknown[]) => void) {}
+  }
+  vi.stubGlobal('ResizeObserver', Measure);
+  const styles = vi
+    .spyOn(window, 'getComputedStyle')
+    .mockReturnValue({ lineHeight: '24px' } as CSSStyleDeclaration);
+  try {
+    show(
+      ['assistant', 'user', 'assistant'].map(
+        (role, i) =>
+          ({
+            type: 'message',
+            role,
+            content: 'Full message ' + i,
+            ts: '2026-12-15',
+          }) as SessionTurn,
+      ),
+      parent,
+    );
+    const buttons = screen.getAllByText('Show more');
+    expect(buttons).toHaveLength(2);
+    fireEvent.click(buttons[0]);
+    expect(buttons[0].getAttribute('aria-expanded')).toBe('true');
+    fireEvent.click(screen.getByText('Show less'));
+    expect(buttons[0].getAttribute('aria-expanded')).toBe('false');
+    expect(screen.getByText('Full message 2').closest('.message-preview')).toBeNull();
+  } finally {
+    styles.mockRestore();
+    vi.unstubAllGlobals();
+  }
 });

@@ -158,7 +158,8 @@ export async function sendAgentMessage({ conversationStore = null, senderRuntime
   const recipientRuntime = await resolveRecipientRuntime(requestedRecipient);
   if (!recipientRuntime?.agentWorkspaceRoot || !recipientRuntime?.agentId) throw new Error('agent_message_recipient_unavailable');
   const recipient = agentId(recipientRuntime.agentId, 'agent_message_recipient');
-  if (sender === recipient) throw new Error('agent_message_self_send_forbidden');
+  const self = sender === recipient;
+  if (self && (groupChannelContext || !text(targetSessionId))) throw new Error('agent_message_self_send_forbidden');
   await assertFreshA2AParticipant(senderRuntime, resolveRecipientRuntime);
   await assertFreshA2AParticipant(recipientRuntime, resolveRecipientRuntime);
   if (groupChannelContext) assertTrustedGroupChannelContext(groupChannelContext);
@@ -166,25 +167,34 @@ export async function sendAgentMessage({ conversationStore = null, senderRuntime
   // Only runtime-attested exchange context supplies an implicit return address.
   // Resolve agent aliases first, and never infer routes from transcript/prose.
   const implicitReplySession = replyTo?.recipientAgentId === recipient ? replyTo.sessionId : null;
-  const separateInbox = recipientRuntime.agent?.contextConfig?.a2aInDefault === false;
+  const separateInbox = !self && recipientRuntime.agent?.contextConfig?.a2aInDefault === false;
   const incomingSession = separateInbox ? `a2a-${sender}` : 'default';
   const explicitSession = text(targetSessionId);
   const requestedSession = sessionId(explicitSession || implicitReplySession || incomingSession);
   // Room replies have their own history lane: broadcast participants may both
   // be running and must never wait for each other's operator session to drain.
-  const session = room ? `room-a2a-${createHash('sha256').update(JSON.stringify([room.rootDir, room.channelId])).digest('hex')}`
+  const session = room ? `room-a2a-${createHash('sha256').update(JSON.stringify([room.rootDir, room.channelId, ...(room.generation && room.generation !== '0' ? [room.generation] : [])])).digest('hex')}`
     : separateInbox && requestedSession === 'default' ? incomingSession : requestedSession;
   if (!room) await assertPrivateGroupSession({ conversationStore, agentId: recipient, sessionId: session, groupRoot: groupSessionRoot });
   const peerInbox = !room && separateInbox && ((!explicitSession && !implicitReplySession) || requestedSession === 'default');
   const sourceMetadata = await conversationStore.getMetadata({ agentId: sender, sessionId: sourceSessionId || 'default' });
   const source = sessionId(sourceMetadata?.contextIsolation?.historySessionId || sourceSessionId || 'default');
+  if (self) {
+    // Compare logical history as well as the isolated execution lane. Never
+    // redirect an explicitly addressed self message to a different inbox.
+    const destination = await conversationStore.getMetadata({ agentId: recipient, sessionId: session });
+    if ([source, sourceSessionId].includes(requestedSession) || [source, sourceSessionId].includes(session)
+        || destination?.contextIsolation?.historySessionId) throw new Error('agent_message_self_send_forbidden');
+    await assertPrivateGroupSession({ conversationStore, agentId: sender, sessionId: source, groupRoot: groupSessionRoot });
+    if (replyTo && resolvedMode !== 'deliver') throw new Error('agent_message_reply_cycle');
+  }
   if (citationEntryIds != null && (groupChannelContext || resolvedMode === 'deliver' || !sourceSessionId)) {
     throw new Error('agent_message_citations_private_reply_only');
   }
   const citations = citationEntryIds == null ? null
     : await resolveCitations(conversationStore, sender, source, citationEntryIds, abortSignal);
   const citationFields = citations ? { citationEntryIds: citations.entries.map(entry => entry.entryId) } : {};
-  const deliveryId = createHash('sha256').update(JSON.stringify([sender, recipient, source, session, runId || null, resolvedMode, body, ...(citations ? [citations] : []), ...(room ? [room.rootDir, room.channelId] : [])])).digest('hex');
+  const deliveryId = createHash('sha256').update(JSON.stringify([sender, recipient, source, session, runId || null, resolvedMode, body, ...(citations ? [citations] : []), ...(room ? [room.rootDir, room.channelId, ...(room.generation && room.generation !== '0' ? [room.generation] : [])] : [])])).digest('hex');
   // A runtime-attested return is part of the original conversation, not a
   // new independent A2A ingress (even when that agent has a dedicated inbox).
   const contextBoundary = room ? { key: `room-a2a:${sender}:${source}:${runId || deliveryId}` } : session !== implicitReplySession && session !== 'default' && recipientRuntime.agent?.contextConfig?.a2aInDefault === false
@@ -357,10 +367,10 @@ export async function sendAgentMessage({ conversationStore = null, senderRuntime
       const replyStatus = chatTerminalStatus({ ...reply, ok: reply?.ok !== false });
       const failedPartial = replyDecision !== 'blocked' && replyStatus !== 'completed';
       if (failedPartial) recovery.modelFailure ||= projectModelFailure({ code: replyDecision || 'model_failed' });
-      // Mirrored final answers are incoming A2A too, not an exception to the
-      // sender's inbox preference. Resolve afresh: the owner may toggle mid-run.
+      // Only peer answers follow the current inbox preference. A self exchange
+      // returns to its own originating history, including default.
       const replyRecipientRuntime = await resolveRecipientRuntime(sender);
-      const replySession = source === 'default' && replyRecipientRuntime?.agent?.contextConfig?.a2aInDefault === false
+      const replySession = !self && source === 'default' && replyRecipientRuntime?.agent?.contextConfig?.a2aInDefault === false
         ? `a2a-${recipient}` : source;
       if (replySession !== source) {
         await conversationStore.updateMetadata({ agentId: sender, sessionId: replySession,

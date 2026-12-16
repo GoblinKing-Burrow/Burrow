@@ -1,3 +1,4 @@
+import { admissionRefusal } from '../admission';
 import { ForgeSchematic } from './ForgeSchematic';
 import { useConfirm } from '../../app/ConfirmDialog';
 import { rovingKeys } from '../../app/keyboardWidgets';
@@ -37,7 +38,11 @@ type ForgeModel = {
   agentReferenceImage?: { available: boolean; reason?: string | null };
   referenceArtifacts?: { available: boolean; maxImages?: number; reason?: string | null };
   videoOptions?: VideoCapability;
-  imageOptions?: { outputFormats: ImageOutputFormat[]; sizes: string[] };
+  imageOptions?: {
+    outputFormats: ImageOutputFormat[];
+    sizes: string[];
+    sizesByFormat?: Partial<Record<ImageOutputFormat, string[]>>;
+  };
 };
 type ForgeCatalog = {
   models: ForgeModel[];
@@ -400,7 +405,9 @@ export function Forge({
   const [selectedJobId, setSelectedJobId] = useState('');
   const loadSequence = useRef(0);
   const activeAgentRef = useRef(selectedAgentId);
-  const idempotencyRef = useRef<{ signature: string; key: string } | null>(null);
+  const idempotencyRef = useRef<{ signature: string; key: string; uncertain?: boolean } | null>(
+    null,
+  );
 
   useEffect(() => {
     activeAgentRef.current = selectedAgentId;
@@ -574,6 +581,8 @@ export function Forge({
   // erase the first edit made after the catalog exposes those controls.
   if (imageState.scope !== imageScope) setImageState({ scope: imageScope, draft: null });
   const imageDraft = editedImageDraft ?? defaultImageDraft(imageCapability?.outputFormats);
+  const imageSizes =
+    imageCapability?.sizesByFormat?.[imageDraft.outputFormat] ?? imageCapability?.sizes ?? [];
   const imageError = imageCapability ? imageDraftError(imageDraft) : '';
 
   const savedUnavailableReason =
@@ -673,7 +682,7 @@ export function Forge({
     if (
       imageOptions &&
       (!imageCapability?.outputFormats.includes(imageOptions.outputFormat) ||
-        (imageOptions.size && !imageCapability.sizes.includes(imageOptions.size)))
+        (imageOptions.size && !imageSizes.includes(imageOptions.size)))
     ) {
       setError(
         'These image options are unavailable for the selected model. Choose another format or size.',
@@ -705,7 +714,9 @@ export function Forge({
       ]);
       const existing = idempotencyRef.current;
       const idempotencyKey = existing?.signature === requestSignature ? existing.key : newKey();
-      idempotencyRef.current = { signature: requestSignature, key: idempotencyKey };
+      if (existing?.signature !== requestSignature) {
+        idempotencyRef.current = { signature: requestSignature, key: idempotencyKey };
+      }
       const result = await api<{ job: Job }>('/api/forge/jobs', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -731,7 +742,34 @@ export function Forge({
       setNotice('Forge job accepted.');
       idempotencyRef.current = null;
     } catch (e) {
-      setError(`Could not start generation: ${(e as Error).message}`);
+      const failure = e as Error & {
+        code?: string;
+        status?: number;
+        details?: { requestedImages?: number; maxImages?: number };
+      };
+      const refusal = admissionRefusal(e, idempotencyRef.current?.uncertain);
+      if (refusal) {
+        setError(refusal);
+        return;
+      }
+      if (
+        !failure?.status &&
+        (e instanceof DOMException || !failure?.code) &&
+        (e instanceof TypeError || e instanceof DOMException || failure?.status === 0)
+      ) {
+        if (idempotencyRef.current) idempotencyRef.current.uncertain = true;
+        setError('Submission unconfirmed. Check Forge history before submitting again.');
+        return;
+      }
+      setError(
+        failure.code === 'reference_image_limit_exceeded' ||
+          failure.message === 'reference_image_limit_exceeded'
+          ? Number.isInteger(failure.details?.requestedImages) &&
+            Number.isInteger(failure.details?.maxImages)
+            ? `This generation uses ${failure.details?.requestedImages} reference images, but the model allows ${failure.details?.maxImages}. Choose a different model or reduce the default reference set.`
+            : 'This generation uses more reference images than the selected model supports. Choose a different model or reduce the default reference set.'
+          : `Could not start generation: ${failure.message}`,
+      );
     } finally {
       setBusy(false);
     }
@@ -1036,7 +1074,7 @@ export function Forge({
               <ForgeImageOptions
                 draft={imageDraft}
                 formats={imageCapability.outputFormats}
-                sizes={imageCapability.sizes}
+                sizes={imageSizes}
                 disabled={loading || selectionSaving || busy}
                 onChange={(draft) => setImageState({ scope: imageScope, draft })}
               />

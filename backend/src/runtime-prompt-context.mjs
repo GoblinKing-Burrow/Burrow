@@ -3,6 +3,7 @@ import { appendRuntimeProviderTurn } from './runtime-session-writer.mjs';
 import { buildContextForTurn, prepareContextForTurn } from './context-builder.mjs';
 import { plainChatKernel } from './plain-chat-kernel.mjs';
 import os from 'node:os';
+import { assertTrustedGroupChannelContext } from './group-channel-a2a.mjs';
 import { resolveProjectDirective } from './project-directives.mjs';
 import { projectPromptSkills } from './project-prompt-skills.mjs';
 import { isIP } from 'node:net';
@@ -59,15 +60,21 @@ export async function prepareRuntimePromptContext({ externalOwner, rootDir, sess
   const groupSupport = groupChannelContext?.channelId && Array.isArray(groupChannelContext.turns) ? { groupChannel: groupChannelContext } : {};
   const hostContext = modAgentContext ? null : runtimeHostReference(executionContext);
   signal?.throwIfAborted();
-  const directive = await resolveProjectDirective({ board: stores?.tasks,
+  const binding = groupChannelContext?.projectBinding;
+  if (binding) {
+    assertTrustedGroupChannelContext(groupChannelContext);
+    if (!binding.submissionId) throw Error('project_binding_unverified');
+  }
+  const directive = await resolveProjectDirective({ board: stores?.tasks, binding,
     project: ambientWorkingContext?.activeProject, agentId: runtimeState.agentId, channelId: groupChannelContext?.channelId,
     externalOwner, sessionId: resolvedSessionId });
+  if (binding && !directive) throw Error('project_binding_stale');
   const project = directive?.project ?? ambientWorkingContext?.activeProject;
   // Match the Mod identity’s existing Settings skill capability; project
   // membership does not grant capabilities or expose native working memory.
   const allowSkills = !modAgentContext || agentRuntime?.agent?.modAgent?.capabilities?.skills === true;
   const promptSkills = !allowSkills ? [] : await projectPromptSkills({
-    stores, project, existing: route.promptPlan.promptSkills, managementSkillIds: directive?.managementSkillIds,
+    stores, project, existing: route.promptPlan.promptSkills, directiveSkillIds: directive?.directiveSkillIds,
   });
   const contextBuild = await buildContextForTurn({
     rootDir,
@@ -85,9 +92,10 @@ export async function prepareRuntimePromptContext({ externalOwner, rootDir, sess
     kernel: plainChatKernel({ agentName: agentRuntime?.agent?.name || agentRuntime?.agentId || runtimeState.agentId }),
     selectedSkills: route.promptPlan.selectedSkills,
     promptSkills,
+    availableSkills: allowSkills ? route.skills?.catalog : [],
     supportContext: modAgentContext ? { temporalContext, ...groupSupport, projectDirection: directive?.direction } : { subagents: structuredSubagents, extraEyesReview, workingContext: directive ? { ...ambientWorkingContext, activeProject: project } : ambientWorkingContext, projectDirection: directive?.direction, runtimeHost: hostContext, temporalContext, dreamPreload, childEvidence, sessionRecall, runEvidence, albdruckRecall, ...groupSupport },
     modelProfile: null,
-    task: modelTask,
+    task: modelTask, taskObjective: executionContext.taskCheckout?.initial,
     attachments: promptAttachments,
     attachmentManifest,
     attachmentArtifactRoot: runtimeState.agentWorkspaceRoot,

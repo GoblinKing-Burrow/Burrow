@@ -1,3 +1,4 @@
+import { openCoreOperationHolds } from '../../src/core-operation-holds.mjs';
 import { cleanupMods as cleanupModHosts, loadMods as loadModHosts } from '../../src/mod-runtime.mjs';
 import { publishModTools as publishLoadedModTools } from '../../src/mod-agent-tools.mjs';
 import {
@@ -9,7 +10,7 @@ import { createManagedSkillSnapshotFetcher } from '../../src/managed-skill-snaps
 import { createAgentDeletionDispatch } from '../../src/agent-deletion-dispatch.mjs';
 
 const CORE_MANAGED_SKILLS = Object.freeze([
-  Object.freeze({ id: 'burrow-runtime', repository: 'https://github.com/GoblinKing-Burrow/Burrow-Skills.git', path: 'burrow-runtime/SKILL.md' }),
+  Object.freeze({ id: 'burrow-runtime', repository: 'https://github.com/GoblinKing-Burrow/Burrow-Skills.git', path: 'burrow-runtime/SKILL.md', ref: 'refs/tags/v2026.12.16' }),
 ]);
 
 /** Own the in-memory mod set and the activation/replacement transition protocol.
@@ -40,15 +41,18 @@ export function createModLifecycleService({
   const deletionDispatch = modLoadOptions.stores?.agents?.pendingIdentityDeletions
     ? createAgentDeletionDispatch({ agents: modLoadOptions.stores.agents, getHosts: () => loadedMods, logger }) : null;
   let starting = true;
+  let initializationStarted = false;
   let initialized = false;
   let managedSkillCoreDeclarations = [...coreManagedSkills];
 
   async function reconcileRuntimeManagedSkills(mods = loadedMods) {
+    const preserveUnclaimed = starting;
     const root = await getManagedSkillRoot();
     return reconcileManagedSkillFiles({
       root,
       declarations: activeManagedSkillDeclarations(mods, managedSkillCoreDeclarations),
       fetchSkill: managedSkillFetcher,
+      preserveUnclaimed,
     });
   }
 
@@ -68,16 +72,22 @@ export function createModLifecycleService({
     }
   }
 
-  async function initialize() {
-    if (!starting || initialized) throw new Error('mod_lifecycle_already_initialized');
+  let operationHolds;
+  async function initialize({ discoveredMods, signal } = {}) {
+    if (!starting || initializationStarted) throw new Error('mod_lifecycle_already_initialized');
+
+    initializationStarted = true;
+    if (modLoadOptions.runtimeRoot) {
+      operationHolds = openCoreOperationHolds(modLoadOptions.runtimeRoot);
+    }
+    loadedMods = await loadMods({ ...modLoadOptions, operationHolds, deletionDispatch, discoveredMods, signal });
     initialized = true;
-    loadedMods = await loadMods({ ...modLoadOptions, deletionDispatch });
     reconcileMinionCompletions(loadedMods);
     void deletionDispatch?.wake().catch(() => {});
     return getMods();
   }
 
-  function markReady() { starting = false; }
+  function markReady() { if (!initialized) throw new Error('mod_lifecycle_not_initialized'); starting = false; }
   function getMods() { return [...loadedMods]; }
   function setCoreManagedSkills(skills) {
     if (!Array.isArray(skills)) throw new Error('mod_lifecycle_core_skills_invalid');
@@ -94,14 +104,14 @@ export function createModLifecycleService({
     // Failed/disconnected hosts must still pass through activation on retry.
     if (!reactivate && ['enable', 'enable-recovery'].includes(action) && installed && enabled
       && old?.status === 'loaded' && old.host && !old.host.child?.killed && old.host.child?.connected) return;
-    if (old?.host?.activeOperationCount?.() > 0) throw Object.assign(new Error('mod_busy'), { statusCode: 409 });
+    if (operationHolds?.hasMod(modId) || old?.host?.activeOperationCount?.() > 0) throw Object.assign(new Error('mod_busy'), { statusCode: 409 });
     if (action === 'update-preflight') return;
 
     // A failed uninstall can restore files and lifecycle records after the old
     // host/catalog entry was removed. Re-discover a disabled mod as well as
     // reactivating an enabled one so memory, filesystem, and PostgreSQL converge.
     if (action === 'uninstall-recovery' && installed && !enabled && !old) {
-      const [restored] = await loadMods({ ...modLoadOptions, deletionDispatch, onlyModIds: [modId] });
+      const [restored] = await loadMods({ ...modLoadOptions, operationHolds, deletionDispatch, onlyModIds: [modId] });
       if (!restored) throw Object.assign(new Error('mod_recovery_failed'), { statusCode: 500 });
       loadedMods = [...loadedMods, restored];
       void deletionDispatch?.wake().catch(() => {});
@@ -115,7 +125,7 @@ export function createModLifecycleService({
           ? { ...entry, host: null, routes: [], store: null, lifecycleCleanup: null, status: 'disabled' }
           : entry)
         : loadedMods.filter((entry) => entry.id !== modId);
-      await managedSkillSynchronizer.tick();
+      await managedSkillSynchronizer.tick({ waitForFresh: true });
       return;
     }
 
@@ -137,7 +147,7 @@ export function createModLifecycleService({
       }
     }
 
-    const [next] = await loadMods({ ...modLoadOptions, deletionDispatch, onlyModIds: [modId], replaceExecutionProviders: action === 'update' });
+    const [next] = await loadMods({ ...modLoadOptions, operationHolds, deletionDispatch, onlyModIds: [modId], replaceExecutionProviders: action === 'update' });
     if (!next || next.status !== 'loaded') {
       if (next) await cleanupMods([next], { logger });
       if (exclusiveUpdate && old && !old.host) old.error = next?.error || 'mod_activation_failed';
@@ -157,7 +167,7 @@ export function createModLifecycleService({
     let published = false;
     let oldRetired = false;
     try {
-      if (old?.host?.activeOperationCount?.() > 0) throw Object.assign(new Error('mod_busy'), { statusCode: 409 });
+      if (operationHolds?.hasMod(modId) || old?.host?.activeOperationCount?.() > 0) throw Object.assign(new Error('mod_busy'), { statusCode: 409 });
       resumeAdmissions = old?.host?.pauseAdmissions?.();
       // Tools are published by the catalog write and the provider is needed by
       // configuration hooks. Neither may accept work until the entire update,
@@ -171,7 +181,7 @@ export function createModLifecycleService({
         : [...loadedMods, next];
       published = true;
       // Skill synchronization owns its fetch failure diagnostics and retries.
-      await managedSkillSynchronizer.tick();
+      await managedSkillSynchronizer.tick({ waitForFresh: true });
       await modLoadOptions.onExecutionProviderActivated?.(modId);
       assertCandidateAvailable();
       // Distribution supplies persistence inside the same admission barrier.
@@ -199,7 +209,6 @@ export function createModLifecycleService({
     }
     reconcileMinionCompletions([next]);
     void deletionDispatch?.wake().catch(() => {});
-
   }
 
   return Object.freeze({

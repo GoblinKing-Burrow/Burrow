@@ -1,5 +1,5 @@
 import { editToolsProfile, replaceToolsProfile } from './agent-profile-tool.mjs';
-import { compactSearchMatch } from './search-match-receipt.mjs';
+import { compactSearchMatch, TRAVERSAL_RECEIPT_ROWS } from './search-match-receipt.mjs';
 import { scheduledResultReceipt } from './scheduled-result-receipt.mjs';
 import { createHash } from 'node:crypto';
 import { runtimeHeapStage } from './runtime-heap-diagnostics.mjs';
@@ -56,6 +56,11 @@ function materialEvidenceKeys(results = []) {
     }
     if (result.tool === 'files_read') {
       keys.push(`read:${result.filePath || ''}:${result.offsetBytes || 0}:${result.returnedBytes ?? result.coverage?.returnedBytes ?? 0}:${result.bytes ?? result.coverage?.bytes ?? 0}:${result.contentHash || ''}`);
+      continue;
+    }
+    if (result.tool === 'shell_exec' && result.outputReceipt?.stream) {
+      const { operationId, stream, offsetBytes, nextOffsetBytes } = result.outputReceipt;
+      keys.push(`shell_output:${operationId}:${stream}:${offsetBytes}:${nextOffsetBytes}`);
       continue;
     }
     if (result.tool === 'shell_exec') {
@@ -395,8 +400,13 @@ function compactPromptEvidenceResult(result = {}) {
   if (typeof result.query === 'string') compact.query = result.query.slice(0, 1_000);
   if (typeof result.project === 'string') compact.project = result.project.slice(0, 500);
   if (Array.isArray(result.entries)) compact.entries = result.entries.slice(0, 20).map((item) => ({ path: item?.path || null, type: item?.type || null }));
-  if (Array.isArray(result.paths)) compact.paths = result.paths.slice(0, 20);
-  if (Array.isArray(result.matches)) compact.matches = result.matches.slice(0, 20).map((item) => compactSearchMatch(item));
+  if (['files_find', 'files_search'].includes(result.tool) && typeof result.hasMore === 'boolean') {
+    compact.hasMore = result.hasMore;
+    compact.nextCursor = result.nextCursor ?? null;
+    compact.incomplete = Boolean(result.incomplete);
+  }
+  if (Array.isArray(result.paths)) compact.paths = result.paths.slice(0, TRAVERSAL_RECEIPT_ROWS);
+  if (Array.isArray(result.matches)) compact.matches = result.matches.slice(0, TRAVERSAL_RECEIPT_ROWS).map((item) => compactSearchMatch(item));
   if (typeof result.requestedProject === 'string') compact.requestedProject = result.requestedProject.slice(0, 500);
   if (Number.isFinite(Number(result.resultCount))) compact.resultCount = Number(result.resultCount);
   if (Array.isArray(result.results)) {
@@ -436,7 +446,7 @@ function compactPromptEvidenceResult(result = {}) {
     runtime_context_inspect: ['environment', 'references'],
     mcp_call: ['output', 'protectedValues'], session_read_handoff: ['handoff'],
     forge_catalog: ['models', 'music', 'video', 'sourceAttachments', 'defaults'],
-    forge_create_job: ['job', 'replayed', 'attachments'], forge_list_jobs: ['jobs'],
+    forge_create_job: ['job', 'replayed', 'attachments', 'requestedImages', 'maxImages'], forge_list_jobs: ['jobs'],
     forge_inspect_job: ['job'], forge_attach_artifact: ['attachment'],
     forge_list_gallery_folders: ['folders'], forge_list_gallery_images: ['folderId', 'images'],
     forge_move_gallery_image: ['jobId', 'artifactId', 'folderId'],

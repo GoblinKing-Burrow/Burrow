@@ -1,8 +1,11 @@
+import { checkPromptEnvelope } from './request-resource-budgets.mjs';
+import { coreOperationIdentity } from './core-operation-holds.mjs';
 import { invokePage } from './secret-reference-pages.mjs';
 import { pathToFileURL } from 'node:url';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import Ajv from 'ajv';
 import addFormats from 'ajv-formats';
+import { validSharedParticipantTags } from './mod-shared-subscriptions.mjs';
 import { remoteTelemetryConfiguration } from './remote-telemetry-configuration.mjs';
 import { boundaryDiagnostic } from './diagnostic-boundary.mjs';
 
@@ -26,13 +29,29 @@ const cancelledInvocations = new Set();
 let diagnosticHandlers = null;
 let agentContextProvider = null;
 let sharedContextProvider = null;
+let projectActivity = null;
+let sharedContextParticipantTags;
 let runCompletionHandler = null;
 let minionCompletionHandler = null;
 let agentDeletedHandler = null;
 let operatorDecisionHandler = null;
 const pendingStore = new Map();
 const pendingCapabilities = new Map();
+const overflowReceipts = new WeakMap();
 const invocationScope = new AsyncLocalStorage();
+// Keep each host request bounded. Never publish a partial activity observation.
+async function readActivity(input = {}) {
+  if (!Array.isArray(input?.agentIds) || input.agentIds.length <= 100) return capabilityRequest('readAgentRunActivity', input);
+  const ids = [...new Set(input.agentIds)];
+  const runs = [];
+  for (let i = 0; i < ids.length; i += 100) {
+    const batch = await capabilityRequest('readAgentRunActivity', { ...input, agentIds: ids.slice(i, i + 100) });
+    if (!Array.isArray(batch?.runs)) throw new Error('mod_activity_unavailable');
+    runs.push(...batch.runs);
+  }
+  return { runs };
+}
+
 function capabilityRequest(method, input, { signal } = {}) {
   if (stopping || !process.connected) return Promise.reject(new Error("mod_capability_unavailable"));
   const inheritedInvocation = invocationScope.getStore();
@@ -52,7 +71,7 @@ function capabilityRequest(method, input, { signal } = {}) {
     signal?.addEventListener("abort", cancel, { once: true });
     pendingCapabilities.set(requestId, { resolve, reject, signal, cancel });
     send({ type: "capability-request", requestId, method, input, parentInvocationId: activeInvocation?.invocationId || null }, (error) => {
-      if (error && pendingCapabilities.delete(requestId)) { signal?.removeEventListener("abort", cancel); reject(new Error("mod_capability_unavailable")); }
+      if (error && pendingCapabilities.delete(requestId)) { signal?.removeEventListener("abort", cancel); reject(error.message === "request_body_too_large" ? error : new Error("mod_capability_unavailable")); }
     });
     if (signal?.aborted) cancel();
   });
@@ -71,6 +90,8 @@ function traceContextCarrier(value) {
     || (tracestate && (tracestate.length > 512 || /[\r\n]/.test(tracestate)))) throw new Error('remote_trace_context_invalid');
   return { traceparent, ...(tracestate ? { tracestate } : {}) };
 }
+let systemModId = null;
+let restoredLookupPending = false;
 let controllerInstanceId = null;
 const SYSTEM_PROTOCOL = 'execution-provider-v1';
 
@@ -78,6 +99,9 @@ function send(message, callback) {
   if (!process.connected) {
     callback?.(new Error('mod_host_disconnected'));
     return;
+  }
+  if (message.type === 'capability-request') {
+    try { checkPromptEnvelope(message); } catch (error) { callback(error); return; }
   }
   process.send(message, callback);
 }
@@ -130,6 +154,8 @@ function storeRequest(scope, method, args) {
 function settingsApi() {
   return Object.freeze({
     get: (name, fallback = null) => storeRequest('settings', 'get', [name, fallback]),
+    getVersioned: name => storeRequest('settings', 'getVersioned', [name]),
+    compareAndSet: (name, revision, value) => storeRequest('settings', 'compareAndSet', [name, revision, value]),
     keys: (input = {}) => storeRequest('settings', 'keys', [input]),
     set: (name, value) => storeRequest('settings', 'set', [name, value]),
     delete: (name) => storeRequest('settings', 'delete', [name]),
@@ -165,8 +191,15 @@ function registrar(modId) {
     agentContext: Object.freeze({ register(provider) {
       if (!registrationOpen || agentContextProvider || typeof provider !== 'function') throw new Error('mod_agent_context_registration_invalid');
       agentContextProvider = provider;
-    }, registerShared(provider) {
-      if (!registrationOpen || sharedContextProvider || typeof provider !== 'function') throw new Error('mod_shared_context_registration_invalid');
+    }, registerProjectActivity(handler) {
+      if (!registrationOpen || projectActivity || typeof handler !== 'function') throw Error('mod_project_activity_invalid');
+      projectActivity = handler;
+    }, registerShared(provider, options) {
+      if (!registrationOpen || sharedContextProvider || typeof provider !== 'function'
+        || (options !== undefined && (!options || typeof options !== 'object' || Array.isArray(options)
+          || !Object.hasOwn(options, 'participantTags') || Object.keys(options).some(key => key !== 'participantTags')
+          || !validSharedParticipantTags(options.participantTags)))) throw new Error('mod_shared_context_registration_invalid');
+      sharedContextParticipantTags = options && [...options.participantTags];
       sharedContextProvider = provider;
     } }),
     toolsApi: Object.freeze({ register({ name, description, inputSchema, handler, resolveProtectedReference, availability = 'grant-required' }) {
@@ -231,7 +264,7 @@ async function activate(message) {
     minions: Object.freeze({ catalog: (input = {}) => capabilityRequest('minionCatalog', input), submit: input => capabilityRequest('submitMinion', input), read: jobId => capabilityRequest('readMinion', {jobId}), cancel: jobId => capabilityRequest('cancelMinion', {jobId}), onCompleted(handler) { if (minionCompletionHandler || typeof handler !== 'function') throw new Error('mod_minion_handler_invalid'); minionCompletionHandler = handler; } }),
     followThrough: Object.freeze({ register: input => capabilityRequest('registerFollowThrough', input), complete: input => capabilityRequest('completeFollowThrough', input) }),
     forge: Object.freeze({ references: Object.freeze({ get: key => capabilityRequest('getForgeReferenceImage', { key }), put: (key, body) => capabilityRequest('putForgeReferenceImage', { key, body }), remove: key => capabilityRequest('removeForgeReferenceImage', { key }) }), images: Object.freeze({ status: () => capabilityRequest("getForgeImageStatus", {}), create: (input) => capabilityRequest("createForgeImage", input) }), jobs: Object.freeze({ read: (jobId) => capabilityRequest("readForgeImageJob", { jobId }), publish: (jobId) => capabilityRequest("publishForgeImageJob", { jobId }) }) }),
-    agents: Object.freeze({ onDeleted: registration.onDeleted, runs: Object.freeze({ list: (input = {}) => capabilityRequest("listAgentRunCompletions", input), activity: (input = {}) => capabilityRequest("readAgentRunActivity", input), onCompleted(handler) { if (runCompletionHandler || typeof handler !== "function") throw new Error("mod_agent_run_handler_invalid"); runCompletionHandler = handler; } }), owned: Object.freeze({ referenceImages: Object.freeze({ get: agentId => capabilityRequest('getOwnedAgentReferenceImage', {agentId}), put: (agentId, body) => capabilityRequest('putOwnedAgentReferenceImage', {agentId, body}), remove: agentId => capabilityRequest('removeOwnedAgentReferenceImage', {agentId}) }), list: () => capabilityRequest('listOwnedAgents', {}), create: input => capabilityRequest('createOwnedAgent', input), read: agentId => capabilityRequest('readOwnedAgent', { agentId }), update: (agentId, patch) => capabilityRequest('updateOwnedAgent', { agentId, patch }), remove: agentId => capabilityRequest('removeOwnedAgent', { agentId }) }), context: registration.agentContext, sessions: Object.freeze({ create: input => capabilityRequest("createExternalSession", input), model: input => capabilityRequest("readExternalSessionModel", input), setModel: input => capabilityRequest("setExternalSessionModel", input) }), list: (input = {}) => capabilityRequest("listAgents", input), turns: Object.freeze({ submit: (input) => capabilityRequest("submitExternalTurn", input), read: (turnId) => capabilityRequest("readExternalTurn", { turnId }), readAttachment: (turnId, attachmentId) => capabilityRequest("readExternalTurnAttachment", { turnId, attachmentId }), cancel: (turnId) => capabilityRequest("cancelExternalTurn", { turnId }) }) }),
+    agents: Object.freeze({ onDeleted: registration.onDeleted, runs: Object.freeze({ list: (input = {}) => capabilityRequest("listAgentRunCompletions", input), activity: readActivity, onCompleted(handler) { if (runCompletionHandler || typeof handler !== "function") throw new Error("mod_agent_run_handler_invalid"); runCompletionHandler = handler; } }), owned: Object.freeze({ referenceImages: Object.freeze({ get: agentId => capabilityRequest('getOwnedAgentReferenceImage', {agentId}), put: (agentId, body) => capabilityRequest('putOwnedAgentReferenceImage', {agentId, body}), remove: agentId => capabilityRequest('removeOwnedAgentReferenceImage', {agentId}) }), list: () => capabilityRequest('listOwnedAgents', {}), create: input => capabilityRequest('createOwnedAgent', input), read: agentId => capabilityRequest('readOwnedAgent', { agentId }), update: (agentId, patch) => capabilityRequest('updateOwnedAgent', { agentId, patch }), remove: agentId => capabilityRequest('removeOwnedAgent', { agentId }) }), context: registration.agentContext, sessions: Object.freeze({ create: input => capabilityRequest("createExternalSession", input), model: input => capabilityRequest("readExternalSessionModel", input), setModel: input => capabilityRequest("setExternalSessionModel", input) }), list: (input = {}) => capabilityRequest("listAgents", input), turns: Object.freeze({ submit: (input) => capabilityRequest("submitExternalTurn", input), read: (turnId) => capabilityRequest("readExternalTurn", { turnId }), readAttachment: (turnId, attachmentId) => capabilityRequest("readExternalTurnAttachment", { turnId, attachmentId }), cancel: (turnId) => capabilityRequest("cancelExternalTurn", { turnId }) }) }),
     operator: Object.freeze({ timezone: () => capabilityRequest("getOperatorTimezone", {}), displayIdentity: () => capabilityRequest("getOperatorIdentity", {}),
       // Owner-bound: Core supplies the installed mod identity for every call.
       // There is deliberately no answer path; only the operator answers.
@@ -278,6 +311,7 @@ async function activate(message) {
     });
   }
   if (message.systemCapability === SYSTEM_PROTOCOL) {
+    systemModId = modId;
     controllerInstanceId = String(message.controllerInstanceId || '');
     if (!controllerInstanceId) throw new Error('system_controller_instance_invalid');
     let registration = null;
@@ -289,7 +323,8 @@ async function activate(message) {
         const owner = {};
         registration = owner;
         systemController = controller;
-        send({ type: 'system-controller-ready', protocol: SYSTEM_PROTOCOL });
+        send({ type: 'system-controller-ready', protocol: SYSTEM_PROTOCOL, operationLifecycle: controller.operationLifecycle === true,
+          tracksDispatch: typeof controller.operationLifecycle === 'boolean', restoredLookup: typeof controller.lookupRestoredOperation === 'function' });
         return () => {
           if (registration !== owner) return;
           registration = null;
@@ -304,7 +339,7 @@ async function activate(message) {
   scheduledRegistrationOpen = false;
   cleanup = typeof result === 'function' ? result : result && typeof result.close === 'function' ? () => result.close() : null;
   const secretReferencePageSchemes = [...secretReferenceProviders].filter(([, provider]) => provider.listPage).map(([scheme]) => scheme);
-  send({ type: 'activated', secretReferencePageSchemes, scheduledCallbacks: [...scheduledCallbacks.values()].map(value => value.input), routes: registration.routes, tools: registration.tools, diagnostics: Boolean(diagnosticHandlers), secretReferenceSchemes: [...secretReferenceProviders.keys()], runCompletionHandler: Boolean(runCompletionHandler), minionCompletionHandler: Boolean(minionCompletionHandler), agentDeletedHandler: Boolean(agentDeletedHandler), operatorDecisionHandler: Boolean(operatorDecisionHandler), agentContext: Boolean(agentContextProvider), sharedContext: Boolean(sharedContextProvider) });
+  send({ type: 'activated', projectActivity: Boolean(projectActivity), secretReferencePageSchemes, scheduledCallbacks: [...scheduledCallbacks.values()].map(value => value.input), routes: registration.routes, tools: registration.tools, diagnostics: Boolean(diagnosticHandlers), secretReferenceSchemes: [...secretReferenceProviders.keys()], runCompletionHandler: Boolean(runCompletionHandler), minionCompletionHandler: Boolean(minionCompletionHandler), agentDeletedHandler: Boolean(agentDeletedHandler), operatorDecisionHandler: Boolean(operatorDecisionHandler), agentContext: Boolean(agentContextProvider), sharedContext: Boolean(sharedContextProvider), sharedContextParticipantTags });
 }
 
 async function invoke(message) {
@@ -312,7 +347,7 @@ async function invoke(message) {
   const pageScheme = message.routeId?.startsWith(pagePrefix) ? message.routeId.slice(pagePrefix.length) : null;
   const secretListScheme = message.routeId?.startsWith("secret-reference-list:") ? message.routeId.slice(22) : null;
   const secretResolveScheme = message.routeId?.startsWith("secret-reference-resolve:") ? message.routeId.slice(25) : null;
-  const handler = message.routeId?.startsWith('scheduled-callback:') ? scheduledCallbacks.get(message.routeId.slice(19))?.handler : message.routeId === 'agent-deleted' ? agentDeletedHandler : message.routeId === 'agent-run-completion' ? runCompletionHandler : message.routeId === 'minion-completion' ? minionCompletionHandler : message.routeId === 'operator-decision-changed' ? operatorDecisionHandler : message.routeId === 'agent-context' ? agentContextProvider : message.routeId === 'shared-context' ? sharedContextProvider : pageScheme ? secretReferenceProviders.get(pageScheme)?.listPage : secretListScheme ? secretReferenceProviders.get(secretListScheme)?.list : secretResolveScheme ? secretReferenceProviders.get(secretResolveScheme)?.resolve : message.routeId?.startsWith("protected:") ? protectedResolvers.get(message.routeId.slice(10)) : message.routeId?.startsWith("tool:") ? toolHandlers.get(message.routeId.slice(5)) : message.routeId === "diagnostic-list" ? diagnosticHandlers?.listJobs : message.routeId === "diagnostic-detail" ? diagnosticHandlers?.getJob : handlers.get(message.routeId);
+  const handler = message.routeId === 'project-activity' ? projectActivity : message.routeId?.startsWith('scheduled-callback:') ? scheduledCallbacks.get(message.routeId.slice(19))?.handler : message.routeId === 'agent-deleted' ? agentDeletedHandler : message.routeId === 'agent-run-completion' ? runCompletionHandler : message.routeId === 'minion-completion' ? minionCompletionHandler : message.routeId === 'operator-decision-changed' ? operatorDecisionHandler : message.routeId === 'agent-context' ? agentContextProvider : message.routeId === 'shared-context' ? sharedContextProvider : pageScheme ? secretReferenceProviders.get(pageScheme)?.listPage : secretListScheme ? secretReferenceProviders.get(secretListScheme)?.list : secretResolveScheme ? secretReferenceProviders.get(secretResolveScheme)?.resolve : message.routeId?.startsWith("protected:") ? protectedResolvers.get(message.routeId.slice(10)) : message.routeId?.startsWith("tool:") ? toolHandlers.get(message.routeId.slice(5)) : message.routeId === "diagnostic-list" ? diagnosticHandlers?.listJobs : message.routeId === "diagnostic-detail" ? diagnosticHandlers?.getJob : handlers.get(message.routeId);
   if (!handler) throw new Error('mod_route_handler_not_found');
   const controller = new AbortController();
   activeInvocations.set(message.requestId, controller);
@@ -366,7 +401,10 @@ process.on('message', async (message) => {
     try {
       const result = await systemController.codexRpc(message.request);
       send({ type: 'system-controller-codex-result', protocol: SYSTEM_PROTOCOL, controllerInstanceId, requestId: message.requestId, ok: true, result }, () => {});
-    } catch { send({ type: 'system-controller-codex-result', protocol: SYSTEM_PROTOCOL, controllerInstanceId, requestId: message.requestId, ok: false }, () => {}); }
+    } catch (error) {
+      send({ type: 'system-controller-codex-result', protocol: SYSTEM_PROTOCOL, controllerInstanceId,
+        requestId: message.requestId, ok: false, interrupted: error?.code === 'native_read_interrupted' }, () => {});
+    }
     return;
   }
   if (message?.type === 'system-controller-describe-host') {
@@ -400,6 +438,26 @@ process.on('message', async (message) => {
     }
     return;
   }
+  if (message?.type === 'system-controller-restored-lookup') {
+    if (!validSystemMessage(message, 'system-controller-restored-lookup', { operation: false })
+      || stopping || restoredLookupPending || typeof systemController?.lookupRestoredOperation !== 'function') return;
+    const controller = systemController;
+    let evidence = null;
+    try {
+      const original = Object.freeze(coreOperationIdentity(message.original));
+      if (original.modId !== systemModId || original.controllerInstanceId === controllerInstanceId
+        || !(original.kind === 'process' ? original.tool === 'shell_exec' : NATIVE_FILESYSTEM_TOOLS.has(original.tool))) return;
+      restoredLookupPending = true;
+      const receipt = await controller.lookupRestoredOperation(original);
+      if (receipt?.state === 'terminal' && Object.keys(original).every(key => receipt[key] === original[key])) {
+        evidence = { ...original, state: 'terminal' };
+      }
+    } catch { /* Missing evidence retains the hold. */ }
+    finally { restoredLookupPending = false; }
+    if (!stopping && systemController === controller) send({ type: 'system-controller-restored-lookup-result',
+      protocol: SYSTEM_PROTOCOL, controllerInstanceId, requestId: message.requestId, evidence }, () => {});
+    return;
+  }
   if (message?.type === 'system-controller-filesystem-cancel') {
     if (!validSystemMessage(message, 'system-controller-filesystem-cancel')) return;
     activeSystemFilesystems.get(message.requestId)?.abort.abort();
@@ -419,12 +477,17 @@ process.on('message', async (message) => {
     if (!validSystemMessage({ ...message, operationId: operation?.operationId, targetId: operation?.targetId }, 'system-controller-filesystem-execute')
       || typeof operation.parentRunId !== 'string' || !operation.parentRunId || typeof operation.toolCallId !== 'string' || !operation.toolCallId
       || !NATIVE_FILESYSTEM_TOOLS.has(operation.tool) || !argumentsValue || !systemController?.executeNativeFilesystem) return;
+    const originalIdentity = Object.freeze({ modId: systemModId, controllerInstanceId, requestId: message.requestId,
+      operationId: operation.operationId, targetId: operation.targetId, kind: 'filesystem', tool: operation.tool });
     const abort = new AbortController();
     activeSystemFilesystems.set(message.requestId, { abort, operationId: operation.operationId, targetId: operation.targetId });
     try {
       const result = await systemController.executeNativeFilesystem({ operationId: operation.operationId, targetId: operation.targetId,
         parentRunId: operation.parentRunId, toolCallId: operation.toolCallId, ...(traceContext ? { traceContext } : {}),
-        ...(telemetryConfiguration ? { telemetryConfiguration } : {}), operation: { tool: operation.tool, arguments: argumentsValue } }, { abortSignal: abort.signal });
+        ...(telemetryConfiguration ? { telemetryConfiguration } : {}), operation: { tool: operation.tool, arguments: argumentsValue } }, { abortSignal: abort.signal, originalIdentity, onReconciled(result) {
+        send({ type: 'system-controller-filesystem-result', protocol: SYSTEM_PROTOCOL, controllerInstanceId, requestId: message.requestId,
+          operationId: operation.operationId, targetId: operation.targetId, ok: true, result }, () => {});
+      } });
       if (!activeSystemFilesystems.has(message.requestId)) return;
       send({ type: 'system-controller-filesystem-result', protocol: SYSTEM_PROTOCOL, controllerInstanceId, requestId: message.requestId,
         operationId: operation.operationId, targetId: operation.targetId, ok: true, result }, () => {});
@@ -433,6 +496,17 @@ process.on('message', async (message) => {
       send({ type: 'system-controller-filesystem-result', protocol: SYSTEM_PROTOCOL, controllerInstanceId, requestId: message.requestId,
         operationId: operation.operationId, targetId: operation.targetId, ok: false, error: opaqueCode(error, 'remote_filesystem_failed'), operationState: operationErrorState(error) }, () => {});
     } finally { activeSystemFilesystems.delete(message.requestId); }
+    return;
+  }
+  if (message?.type === 'system-controller-output') {
+    if (!validSystemMessage(message, 'system-controller-output') || stopping) return;
+    const { requestId, targetId, operationId, outputCaller, stream, offsetBytes, maxBytes } = message;
+    const reply = { type: 'system-controller-output-result', protocol: SYSTEM_PROTOCOL, controllerInstanceId,
+      requestId, targetId, operationId };
+    try {
+      const result = await systemController.readProcessOutput({ targetId, operationId, outputCaller, stream, offsetBytes, maxBytes });
+      send({ ...reply, ok: true, result }, () => {});
+    } catch { send({ ...reply, ok: false }, () => {}); }
     return;
   }
   if (message?.type === 'system-controller-process-cancel') {
@@ -450,14 +524,20 @@ process.on('message', async (message) => {
     if (!validSystemMessage({ ...message, operationId: operation?.operationId, targetId: operation?.targetId }, 'system-controller-process-execute')
       || typeof operation.parentRunId !== 'string' || !operation.parentRunId || typeof operation.toolCallId !== 'string' || !operation.toolCallId
       || !operation.process || typeof operation.process !== 'object' || Array.isArray(operation.process) || !systemController?.executeProcess) return;
+    const originalIdentity = Object.freeze({ modId: systemModId, controllerInstanceId, requestId: message.requestId,
+      operationId: operation.operationId, targetId: operation.targetId, kind: 'process', tool: 'shell_exec' });
     const abort = new AbortController();
     activeSystemProcesses.set(message.requestId, { abort, operationId: operation.operationId, targetId: operation.targetId });
     try {
       const result = await systemController.executeProcess({ operationId: operation.operationId, targetId: operation.targetId,
         parentRunId: operation.parentRunId, toolCallId: operation.toolCallId, process: operation.process,
+        ...(operation.outputCaller ? { outputCaller: operation.outputCaller } : {}),
         ...(operation.protectedValues ? { protectedValues: operation.protectedValues } : {}),
         ...(operation.protectedBindingMetadata ? { protectedBindingMetadata: operation.protectedBindingMetadata } : {}),
-        ...(traceContext ? { traceContext } : {}), ...(telemetryConfiguration ? { telemetryConfiguration } : {}) }, { abortSignal: abort.signal });
+        ...(traceContext ? { traceContext } : {}), ...(telemetryConfiguration ? { telemetryConfiguration } : {}) }, { abortSignal: abort.signal, originalIdentity, onReconciled(result) {
+        send({ type: 'system-controller-process-result', protocol: SYSTEM_PROTOCOL, controllerInstanceId, requestId: message.requestId,
+          operationId: operation.operationId, targetId: operation.targetId, ok: true, result }, () => {});
+      } });
       if (!activeSystemProcesses.has(message.requestId)) return;
       send({ type: 'system-controller-process-result', protocol: SYSTEM_PROTOCOL, controllerInstanceId, requestId: message.requestId,
         operationId: operation.operationId, targetId: operation.targetId, ok: true, result }, () => {});
@@ -475,6 +555,7 @@ process.on('message', async (message) => {
     entry.signal?.removeEventListener("abort", entry.cancel);
     if (message.error) {
       const error = new Error(message.error);
+      if (message.overflowReceipt) overflowReceipts.set(error, message.overflowReceipt);
       const details = safeErrorDetails(message.errorDetails);
       if (details) error.details = details;
       entry.reject(error);
@@ -498,7 +579,7 @@ process.on('message', async (message) => {
       process.disconnect();
     }
   } catch (error) {
-    if (message?.type === 'invoke') { if (!cancelledInvocations.delete(message.requestId)) send({ type: 'result', requestId: message.requestId, error: 'mod_route_failed', diagnostic: boundaryDiagnostic(error, 'mod_route'), statusCode: Number(error?.statusCode) || 500 }); }
+    if (message?.type === 'invoke') { if (!cancelledInvocations.delete(message.requestId)) send({ type: 'result', requestId: message.requestId, error: 'mod_route_failed', overflowReceipt: overflowReceipts.get(error), diagnostic: boundaryDiagnostic(error, 'mod_route'), statusCode: Number(error?.statusCode) || 500 }); }
     else {
       try { await shutdown(); } catch {}
       send({ type: 'activation-failed', error: errorText(error) });

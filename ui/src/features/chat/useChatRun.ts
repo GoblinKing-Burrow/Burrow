@@ -1,7 +1,10 @@
+import { beginComposerSend, composerSubmission } from './composerSend';
 import { mcpAppDescriptor } from './mcpApps';
 import { chatProvider, isNativeThinkingProvider } from '../../app/modelSelectionOptions';
 import { contextReportFromResult } from './contextReport';
 import { chatToolIdentity } from './chatToolIdentity';
+import { conversationAuthBlocked, conversationCacheInvalidated } from './chatConversationCache';
+import { conversationAccessRevoked, type ConversationAccessScope } from './conversationLifecycle';
 import { useEffect, useRef, useState } from 'react';
 import {
   api,
@@ -25,7 +28,7 @@ type ActiveRun = {
   runId: string;
   agentId: string;
   sessionId: string;
-  submittedMessage: string;
+  submittedMessage: string | { pendingTurn: SessionTurn; draft: string };
   stage?: ChatLiveStage;
   projection?: LiveStageProjection;
 };
@@ -57,10 +60,10 @@ type StreamToolEvent = {
 
 type ChatRunSession = {
   attached: ChatAttachment[];
-  clearAttachment: () => void;
+  clearAttachment: (sent?: ChatAttachment[]) => void;
   sessionId: string;
   draft: string;
-  setDraft: (value: string) => void;
+  setDraft: (value: string, expected?: string) => void;
   clearError: () => void;
   reportError: (message: string, agentId?: string, sessionId?: string) => void;
   leaveNewSessionForMessage: () => void;
@@ -117,6 +120,13 @@ export function trimStreamedAnswer(streamedAnswer: string, finalAnswer: string) 
     : streamedAnswer;
 }
 
+function removeRunKey<T>(runs: Record<string, T>, key: string) {
+  if (!Object.hasOwn(runs, key)) return runs;
+  const next = { ...runs };
+  delete next[key];
+  return next;
+}
+
 /** Owns one-to-one chat run state, stream lifecycle, and cancellation. */
 export function useChatRun({
   selectedAgentId,
@@ -132,6 +142,33 @@ export function useChatRun({
   const [liveProgressByRun, setLiveProgressByRun] = useState<Record<string, ProgressEntry[]>>({});
   const [liveAnswerByRun, setLiveAnswerByRun] = useState<Record<string, string>>({});
   const streamAbortRef = useRef<Record<string, AbortController>>({});
+  const cancelController = useRef<{ key: string; controller: AbortController } | null>(null);
+  useEffect(() => {
+    const invalidate = () => {
+      for (const stream of Object.values(streamAbortRef.current)) stream.abort();
+      streamAbortRef.current = {};
+      cancelController.current?.controller.abort();
+      setActiveRuns({});
+      setLiveProgressByRun({});
+      setLiveAnswerByRun({});
+    };
+    const revoke = (event: Event) => {
+      const { agentId, sessionId } = (event as CustomEvent<ConversationAccessScope>).detail;
+      const key = runKey(agentId, sessionId);
+      streamAbortRef.current[key]?.abort();
+      delete streamAbortRef.current[key];
+      if (cancelController.current?.key === key) cancelController.current.controller.abort();
+      setActiveRuns((current) => removeRunKey(current, key));
+      setLiveProgressByRun((current) => removeRunKey(current, key));
+      setLiveAnswerByRun((current) => removeRunKey(current, key));
+    };
+    window.addEventListener(conversationCacheInvalidated, invalidate);
+    window.addEventListener(conversationAccessRevoked, revoke);
+    return () => {
+      window.removeEventListener(conversationCacheInvalidated, invalidate);
+      window.removeEventListener(conversationAccessRevoked, revoke);
+    };
+  }, []);
   const activeRunForSelection =
     selectedAgentId && session.sessionId
       ? (activeRuns[runKey(selectedAgentId, session.sessionId)] ?? null)
@@ -169,12 +206,13 @@ export function useChatRun({
   // Composer acceptance follows HTTP success; the returned promise tracks run completion.
   const sendMessage = async (
     draftOverride?: string,
-    onAccepted?: () => void,
+    onAccepted?: () => void | false,
     reply?: ChatReplyReference,
   ) => {
     const message = (draftOverride ?? session.draft).trim();
     if (
       (!message && !session.attached.length) ||
+      conversationAuthBlocked ||
       !selectedAgentId ||
       !session.sessionId ||
       activeRunForSelection ||
@@ -223,57 +261,51 @@ export function useChatRun({
     const abortController = new AbortController();
     const targetKey = runKey(target.agentId, target.sessionId);
     streamAbortRef.current[targetKey] = abortController;
-    setActiveRuns((current) => ({
-      ...current,
-      [targetKey]: { runId, ...target, submittedMessage: message, stage: 'accepted' },
-    }));
-    setLiveProgressByRun((current) => ({ ...current, [targetKey]: [] }));
-    setLiveAnswerByRun((current) => ({ ...current, [targetKey]: '' }));
-    setAgentActivity(target.agentId, 'thinking');
+    const submission = composerSubmission(
+      message,
+      draftOverride ?? session.draft,
+      attachments,
+      reply,
+    );
+    const pendingTurn = { ...submission.pendingTurn, runId };
     const appendVisibleTurn = transientContextCommand
       ? session.appendTransientTurn
       : session.appendTurn;
-    const acceptSubmission = () => {
-      if (abortController.signal.aborted || streamAbortRef.current[targetKey] !== abortController)
-        return;
-      accepted = true;
-      if (onAccepted) onAccepted();
-      else {
-        session.setDraft('');
-        session.clearAttachment();
-      }
-      session.leaveNewSessionForMessage();
-      appendVisibleTurn(target.agentId, target.sessionId, {
-        type: 'message',
-        role: 'user',
-        content: message,
-        ts: new Date().toISOString(),
-        runId,
-        ...(attachments.length || reply
-          ? {
-              metadata: {
-                ...(reply ? { replyTo: reply } : {}),
-                ...(attachments.length
-                  ? {
-                      attachments: attachments.map(({ name, type, size }, index) => ({
-                        index,
-                        name,
-                        type,
-                        size,
-                        encoding: 'data-url',
-                        ...(type.startsWith('image/')
-                          ? { preview: attachments[index].content }
-                          : {}),
-                      })),
-                    }
-                  : {}),
-              },
-            }
-          : {}),
-      });
-    };
+    const send = beginComposerSend(
+      () =>
+        !abortController.signal.aborted && streamAbortRef.current[targetKey] === abortController,
+      () =>
+        setActiveRuns((current) => ({
+          ...current,
+          [targetKey]: {
+            runId,
+            ...target,
+            submittedMessage: { pendingTurn, draft: submission.draft },
+            stage: 'accepted',
+          },
+        })),
+      () => {
+        if (!onAccepted || onAccepted() === false) {
+          session.setDraft('', submission.draft);
+          session.clearAttachment(submission.attachments);
+        }
+        session.leaveNewSessionForMessage();
+        appendVisibleTurn(target.agentId, target.sessionId, pendingTurn);
+        setActiveRuns((current) => {
+          const owner = current[targetKey];
+          if (owner?.runId !== runId) return current;
+          return { ...current, [targetKey]: { ...owner, submittedMessage: message } };
+        });
+      },
+      () =>
+        setActiveRuns((current) =>
+          current[targetKey]?.runId === runId ? removeRunKey(current, targetKey) : current,
+        ),
+    );
+    setLiveProgressByRun((current) => ({ ...current, [targetKey]: [] }));
+    setLiveAnswerByRun((current) => ({ ...current, [targetKey]: '' }));
+    setAgentActivity(target.agentId, 'thinking');
     performance.mark(`chat:${runId}:send`, { startTime: sentAt });
-    let accepted = false;
     let firstUseful = false;
     let streamedAnswer = '';
     let answerModelCall: number | undefined;
@@ -452,7 +484,7 @@ export function useChatRun({
         signal: abortController.signal,
         owner: { runId, sessionId: target.sessionId },
         onEvent: handleEvent,
-        onAccepted: acceptSubmission,
+        onAccepted: send.accept,
       });
       if (streamAbortRef.current[targetKey] !== abortController || abortController.signal.aborted)
         return;
@@ -550,7 +582,7 @@ export function useChatRun({
         // HTTP acceptance means the server may have committed a run even when
         // the terminal event was lost. Polling can miss a fast completed run.
         // Re-read this origin; never manufacture an assistant terminal turn.
-        if (accepted)
+        if (send.accepted)
           void Promise.all([
             session.refreshSessions(target.agentId),
             ...(transientContextCommand
@@ -567,6 +599,7 @@ export function useChatRun({
           );
       }
     } finally {
+      send.finish();
       if (frame) cancelAnimationFrame(frame);
       // A stopped stream may settle after a replacement started in this session.
       if (streamAbortRef.current[targetKey] === abortController) {
@@ -591,10 +624,9 @@ export function useChatRun({
     }
   };
 
-  const cancelController = useRef<AbortController | null>(null);
   useEffect(
     () => () => {
-      cancelController.current?.abort();
+      cancelController.current?.controller.abort();
     },
     [selectedAgentId, selected?.id, session.sessionId],
   );
@@ -628,9 +660,9 @@ export function useChatRun({
       });
       setAgentActivity(run.agentId, 'idle');
     }
-    cancelController.current?.abort();
+    cancelController.current?.controller.abort();
     const controller = new AbortController();
-    cancelController.current = controller;
+    cancelController.current = { key: targetKey, controller };
     try {
       await api(`/api/chat/${encodeURIComponent(run.runId)}/cancel`, {
         signal: controller.signal,

@@ -1,3 +1,5 @@
+import { groupSessionId } from './group-session-id.mjs';
+import { checkoutRoute, openTaskCheckout } from './task-checkout.mjs';
 import { startPersistent } from './persistent-turn.mjs';
 import { conversationRuntimeArgs } from './conversation-settings.mjs';
 import { groupConversationAuthority } from './group-conversation-context.mjs';
@@ -23,7 +25,7 @@ import { addressedParticipantsForSharedContext, sharedContextContinuation } from
 import { isOperatorRuntimeTurn } from './runtime-provenance.mjs';
 import { prepareContextForTurn } from './context-builder.mjs';
 import { createTraceLogger } from './trace-logger.mjs';
-import { resolveRuntimeTracePath, resolveRuntimeStateConfig } from './config.mjs';
+import { requireAgentId, resolveRuntimeTracePath, resolveRuntimeStateConfig } from './config.mjs';
 import { prepareRuntimeSupportContext } from './runtime-support-context.mjs';
 import './workbench-workflow.mjs';
 import { buildContinuationPlan, explicitContinueRequested } from './work-item-service.mjs';
@@ -118,7 +120,7 @@ async function admitGroupRuntimeTurn(options) {
     }
   }
   if (!options.incomingAgentMessage) {
-    if (options.sessionId !== `group-${groupChannelContext.channelId}`) throw new Error('group_chat_session_mismatch');
+    if (options.sessionId !== groupSessionId(groupChannelContext)) throw new Error('group_chat_session_mismatch');
     await options.stores.conversations.updateMetadata({ agentId: actor, sessionId: options.sessionId, update: metadata => {
       if (metadata.groupChannelCreatedAt && groupChannelContext.channelCreatedAt && metadata.groupChannelCreatedAt !== groupChannelContext.channelCreatedAt) throw new Error('group_chat_session_incarnation_mismatch');
       return { ...metadata, sessionKind: 'group-channel', groupChannelId: groupChannelContext.channelId,
@@ -131,6 +133,7 @@ async function admitGroupRuntimeTurn(options) {
 
 export async function runAskChat(options = {}) {
   if (options.groupChannelContext) assertTrustedGroupChannelContext(options.groupChannelContext);
+  if (options.agentRuntime) requireAgentId(options.agentRuntime.agentId);
   const feed = options.stores?.agentRuns;
   let startedAt;
   const completionState = {};
@@ -280,24 +283,22 @@ async function runAskChatUnserialized({
   if (!message && !attachments.length) throw new Error('message is required');
   normalizedArgs.abort_signal?.throwIfAborted();
   delete normalizedArgs.conversationPersistent;
-  const scopedModelArgs = await conversationRuntimeArgs({ stores, args: normalizedArgs,
-    agentId: agentRuntime?.agentId || resolveRuntimeStateConfig({ rootDir, args: normalizedArgs }).agentId,
+  const agentId = requireAgentId(agentRuntime ? agentRuntime.agentId : resolveRuntimeStateConfig({ rootDir, args: normalizedArgs }).agentId);
+  const scopedModelArgs = await conversationRuntimeArgs({ stores, args: { ...normalizedArgs, agent_id: agentId }, agentId,
     sessionId: sessionId || normalizedArgs.session_id || normalizedArgs.run_id || 'default', groupChannelContext });
   const runtimeConfig = await loadRuntimeConfig({ rootDir, args: scopedModelArgs, stores });
   const { defaults, modelConfig, executionBoundaries, runtimeState: loadedRuntimeState, skillsConfig } = runtimeConfig
   const agentContextConfig = agentRuntime?.contextConfig || agentRuntime?.agent?.contextConfig || {};
   const runtimeState = agentRuntime ? {
     ...loadedRuntimeState,
-    agentId: agentRuntime.agentId,
+    agentId,
     agentWorkspaceRoot: path.resolve(agentRuntime.agentWorkspaceRoot),
     agentDataRoot: path.resolve(agentRuntime.agentDataRoot),
     skillsRoot: path.resolve(agentRuntime.skillsRoot),
     filesystemBoundaries: agentRuntime.filesystemBoundaries.map((item) => path.resolve(item)),
   } : loadedRuntimeState;
   normalizedArgs.abort_signal?.throwIfAborted();
-  // Planner/router observability must receive the selected agent's resolved
-  // skill context too; otherwise it can describe Hatchet's default root while
-  // execution correctly uses another agent's catalog.
+  // Planner/router observability and execution must use the same agent's skill catalog.
   const scopedSkillsConfig = {
     ...skillsConfig,
     root: runtimeState.skillsRoot,
@@ -307,7 +308,7 @@ async function runAskChatUnserialized({
   const compatibilityObserver = createCompatibilityObserver();
   const legacyDataRoot = runtimeState.agentDataRoot && runtimeState.dataRoot !== runtimeState.agentDataRoot ? runtimeState.dataRoot : null;
   const explicitLegacyRoot = normalizedArgs.data_root || null;
-  const sessionRoot = normalizedArgs.agent_workspace_root || explicitLegacyRoot || runtimeState.agentWorkspaceRoot || path.join(runtimeState.workspaceRoot, runtimeState.agentId || 'hatchet');
+  const sessionRoot = normalizedArgs.agent_workspace_root || explicitLegacyRoot || runtimeState.agentWorkspaceRoot || path.join(runtimeState.workspaceRoot, runtimeState.agentId);
   const dataRoot = explicitLegacyRoot || normalizedArgs.agent_data_root || runtimeState.agentDataRoot || runtimeState.dataRoot || rootDir;
   const requestedWorkspaceRoot = workspaceRoot ?? normalizedArgs.workspace_root ?? null;
   // A trace run id identifies one turn. A fixed fallback silently merges
@@ -337,10 +338,20 @@ async function runAskChatUnserialized({
   const ownerContext = modAgent ? await resolveModAgentContext(agentRuntime, { sessionId: historySessionId, signal: normalizedArgs.abort_signal }) : null;
   const modAgentContext = ownerContext ? { ownerModId: modAgent.ownerModId, ...ownerContext } : null;
   if (modAgent) assertOwnerStillCurrent();
-  const sharedRoute = await addressedParticipantsForSharedContext({ agentRuntime, incomingAgentMessage, groupChannelContext,
-    runSource, turnSource, command, resolveAgentRuntime });
-  const sharedModContext = await resolveSharedModContext(agentRuntime || { agentId: runtimeState.agentId, agent: { id: runtimeState.agentId } }, { sessionId: historySessionId, signal: normalizedArgs.abort_signal,
-    addressedParticipants: sharedRoute.participants, includeRecipient: sharedRoute.includeRecipient });
+  // Only a native task run or authenticated room dispatch, never ambient checkout.
+  if (groupChannelContext?.projectBinding) assertTrustedGroupChannelContext(groupChannelContext);
+  const taskScope = groupChannelContext?.projectBinding ?? (decisionTask && !groupChannelContext
+    ? { projectId: decisionTask.projectId, taskId: decisionTask.id } : null);
+  let sharedRoute = { participants: [], includeRecipient: false };
+  const sharedModContext = await resolveSharedModContext(agentRuntime || { agentId: runtimeState.agentId, agent: { id: runtimeState.agentId } }, {
+    sessionId: historySessionId, signal: normalizedArgs.abort_signal,
+    taskScope, resolveParticipants: async signal => {
+      const route = await addressedParticipantsForSharedContext({ agentRuntime, incomingAgentMessage, groupChannelContext,
+        runSource, turnSource, command, resolveAgentRuntime, signal });
+      if (!signal.aborted) sharedRoute = route;
+      return route;
+    },
+  });
   const attachmentRetention = stores.albdruck ? (await stores.albdruck.readRetention()).attachmentDays : 30;
   // The trusted room producer has persisted these bytes once. Do not mint
   // participant-specific IDs that disagree with the shared transcript.
@@ -603,9 +614,15 @@ async function runAskChatUnserialized({
   const minionProfiles = []; // Legacy profiles are not part of normal discovery.
   const sharedContinuation = sharedContextContinuation({
     agentRuntime: agentRuntime || { agentId: runtimeState.agentId, agent: { id: runtimeState.agentId } },
-    sessionId: historySessionId, route: sharedRoute, resolveAgentRuntime, signal: normalizedArgs.abort_signal, ownerContext,
+    taskScope, sessionId: historySessionId, route: sharedRoute, resolveAgentRuntime, signal: normalizedArgs.abort_signal, ownerContext,
   });
-  const executionContext = createRuntimeExecutionContext({
+  const taskCheckout = await openTaskCheckout(stores.tasks, checkoutRoute({
+    agentId: runtimeState.agentId, sessionId: resolvedSessionId, conversationId, generation: Number(priorSession.metadata?.resetGeneration || 0),
+    room: groupChannelContext, operatorTurn, decisionTask, runId: resolvedRunId, message,
+    excluded: modAgent || minionDepth.depth !== 0 || contextBoundary || followThrough || workflowFollowThrough || recoveryTurn || externalTurnMetadata ||
+      (!decisionTask && (completionEvent || turnSourceName === 'scheduled' || (incomingAgentMessage && !groupChannelContext))),
+  }));
+  const executionContext = createRuntimeExecutionContext({ taskCheckout,
     decisionSource: !modAgent && minionDepth.depth === 0 ? {resetGeneration:Number(priorSession.metadata?.resetGeneration || 0),
       taskId:decisionTask?.id, projectId:decisionTask?.projectId ?? ambientWorkingContext?.activeProject?.id,
       projectName:decisionTask?.projectName ?? ambientWorkingContext?.activeProject?.name} : null,
@@ -753,7 +770,7 @@ async function runAskChatUnserialized({
           fromAgentName: groupPeerMessage.senderAgentName, kind: 'group-chat' } : {}),
         ...(groupChannelContext ? { groupChannelId: groupChannelContext.channelId, groupEntryId: groupChannelContext.triggerEntryId } : {}),
         ...(chatReply ? { replyTo: chatReply.reference } : {}),
-        providerSpeaker: groupPeerMessage || incomingAgentMessage ? 'peer' : turnSourceName === 'scheduled' ? 'scheduler' : operatorTurn ? 'operator' : 'runtime',
+        providerSpeaker: groupPeerMessage || incomingAgentMessage ? 'peer' : turnSourceName === 'scheduled' ? 'scheduler' : decisionTask ? 'runtime' : operatorTurn ? 'operator' : 'runtime',
         ...(turnSource ? { source: turnSource } : {}),
         ...(completionEvent ? { completionEvent } : {}),
         ...(taskWorkflowWait ? { taskWorkflowWait } : {}),
@@ -773,7 +790,7 @@ async function runAskChatUnserialized({
   const modelTask = message;
   let promptContext;
   try {
-    promptContext = await prepareRuntimePromptContext({ externalOwner: externalTurnMetadata?.ownerModId, rootDir, sessionRoot, resolvedSessionId, preparedContext, runtimeState, runtimeConfig, agentRuntime, stores, route, ambientWorkingContext, structuredSubagents, extraEyesReview, dreamPreload, childEvidence, sessionRecall, runEvidence, albdruckRecall, groupChannelContext, groupConversation, promptAttachments, attachmentManifest, modelTask, logger, modelConfig, executionContext, modAgentContext, sharedModContext: await sharedContinuation.admit(sharedModContext), incomingAgentMessage, operatorTurn, currentSpeaker: turnSourceName === 'scheduled' ? 'scheduler' : null, chatReply, recoveryManifest: recoveryTurn ? continuity.recoveryManifest : null, signal: normalizedArgs.abort_signal, temporalContext: { turnStartedAt, lastOperatorMessageAt, timezone: await operatorTimezone(stores.metadata) } });
+    promptContext = await prepareRuntimePromptContext({ externalOwner: externalTurnMetadata?.ownerModId, rootDir, sessionRoot, resolvedSessionId, preparedContext, runtimeState, runtimeConfig, agentRuntime, stores, route, ambientWorkingContext, structuredSubagents, extraEyesReview, dreamPreload, childEvidence, sessionRecall, runEvidence, albdruckRecall, groupChannelContext, groupConversation, promptAttachments, attachmentManifest, modelTask, logger, modelConfig, executionContext, modAgentContext, sharedModContext: await sharedContinuation.admit(sharedModContext), incomingAgentMessage, operatorTurn: operatorTurn && !decisionTask, currentSpeaker: turnSourceName === 'scheduled' ? 'scheduler' : null, chatReply, recoveryManifest: recoveryTurn ? continuity.recoveryManifest : null, signal: normalizedArgs.abort_signal, temporalContext: { turnStartedAt, lastOperatorMessageAt, timezone: await operatorTimezone(stores.metadata) } });
   } catch (error) {
     // Context preparation can reject before returning its final inspection.
     // Route that exact budget failure through the same durable blocked owner,

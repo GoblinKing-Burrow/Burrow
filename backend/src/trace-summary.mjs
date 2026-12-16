@@ -1,6 +1,7 @@
+import { validTraceRunId } from './trace-run-id.mjs';
+export { validTraceRunId };
 import { mcpAppDescriptor } from './mcp-app-protocol.mjs';
 import { archiveReadCheckpoint, archiveReadTasks } from './archive-read-scope.mjs';
-import { existsSync } from 'node:fs';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { redactAndTruncateText, redactText } from './redaction.mjs';
@@ -44,20 +45,6 @@ function byType(records) {
   return counts;
 }
 
-
-function dataRootFromTraceRoot(traceRoot) {
-  const resolved = path.resolve(traceRoot);
-  if (path.basename(resolved) === 'traces' && path.basename(path.dirname(resolved)) === 'cache') {
-    const runtimeRoot = path.dirname(path.dirname(resolved));
-    const deployedDataRoot = path.join(runtimeRoot, 'workspace', 'hatchet');
-    return existsSync(deployedDataRoot) ? deployedDataRoot : runtimeRoot;
-  }
-  return resolved;
-}
-
-export function validTraceRunId(runId) {
-  return typeof runId === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(runId);
-}
 
 async function containedTraceDirectory(traceRoot, runId, options = {}) {
   archiveReadCheckpoint(options);
@@ -183,6 +170,7 @@ function modelActivityFromTimeline(timeline = []) {
 
 function compactPayload(record) {
   const payload = record.payload || {};
+  const cwd = payload.cwd ? redactText(payload.cwd) : null;
   const compact = {
     stage: payload.stage || null,
     requestId: payload.requestId || null,
@@ -217,7 +205,8 @@ function compactPayload(record) {
     modToolName: typeof payload.modToolName === 'string' ? payload.modToolName.trim() || null : null,
     skillId: payload.skillId || null,
     skillName: payload.skillName || null,
-    cwd: payload.cwd ? redactText(payload.cwd).slice(0, 1000) : null,
+    cwd: cwd?.slice(0, 1000) ?? null,
+    ...(cwd?.length > 1000 ? { cwdTruncated: true } : {}),
     exitCode: payload.exitCode ?? null,
     command: payload.command ? redactText(payload.command) : null,
     filePath: payload.filePath || null,
@@ -309,10 +298,21 @@ async function latestReceiptAuthorityEvidence({ conversationStore, agentId, runI
   return null;
 }
 
-async function linkedWorkItems({ rootDir, runId, sessionId, signal, deadline }) {
+async function linkedWorkItems({ rootDir, runId, sessionId, agentId, requestedSessionId, workItemsCursor, signal, deadline }) {
+  const scope = ['linked-work-v1', agentId, requestedSessionId, sessionId, runId];
+  const cursorFor = name => Buffer.from(JSON.stringify([...scope, name])).toString('base64url');
+  let after = null;
+  if (workItemsCursor != null) {
+    try {
+      after = JSON.parse(Buffer.from(workItemsCursor, 'base64url').toString()).at(-1);
+      if (typeof after !== 'string' || !after || cursorFor(after) !== workItemsCursor) throw new Error();
+    } catch {
+      throw Object.assign(new Error('invalid_work_items_cursor'), { statusCode: 400 });
+    }
+  }
   const options = { signal, deadline };
   archiveReadCheckpoint(options);
-  const dataRoot = dataRootFromTraceRoot(rootDir);
+  const dataRoot = path.resolve(rootDir);
   const candidateDirs = [path.join(dataRoot, 'sessions', '_work-items'), path.join(dataRoot, 'work-items')];
   let workItemsDir = candidateDirs[0];
   let entries = [];
@@ -327,9 +327,11 @@ async function linkedWorkItems({ rootDir, runId, sessionId, signal, deadline }) 
     }
   }
   archiveReadCheckpoint(options);
-  if (!entries.length) return [];
   const linked = [];
-  for (const entry of entries.filter((item) => item.isDirectory())) {
+  let last = null;
+  // Directory names provide a unique stable key, including for legacy duplicate item IDs.
+  const dirs = entries.filter(item => item.isDirectory() && (after === null || item.name > after));
+  for (const entry of dirs.sort((a,b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)) {
     archiveReadCheckpoint(options);
     let item = null;
     try {
@@ -340,6 +342,8 @@ async function linkedWorkItems({ rootDir, runId, sessionId, signal, deadline }) 
       if (error?.code === 'ENOENT' || error instanceof SyntaxError) continue;
       throw error;
     }
+    if (item.agentId && item.agentId !== agentId) continue;
+    if (item.sessionId && (sessionId || requestedSessionId) && item.sessionId !== (sessionId || requestedSessionId)) continue;
     const matchingSteps = (item.steps || []).filter((step) => {
       if (runId && step.runId === runId) return true;
       if (runId && typeof step.traceDir === 'string' && (step.traceDir.endsWith(`/traces/${runId}`) || step.traceDir.endsWith(`/${runId}`))) return true;
@@ -347,6 +351,8 @@ async function linkedWorkItems({ rootDir, runId, sessionId, signal, deadline }) 
     });
     const sessionMatch = sessionId && item.sessionId === sessionId;
     if (!sessionMatch && matchingSteps.length === 0) continue;
+    if (linked.length === 20) return { workItems: linked, workItemsNextCursor: cursorFor(last) };
+    last = entry.name;
     linked.push({
       id: item.id || entry.name,
       title: item.title || null,
@@ -356,7 +362,7 @@ async function linkedWorkItems({ rootDir, runId, sessionId, signal, deadline }) 
       matchingSteps: matchingSteps.map((step) => ({ step: step.step || null, runId: step.runId || null, traceDir: step.traceDir || null, decision: step.decision || null, ok: step.ok ?? null })),
     });
   }
-  return linked.sort((a, b) => String(a.id).localeCompare(String(b.id))).slice(0, 20);
+  return { workItems: linked, workItemsNextCursor: null };
 }
 
 function authorityEntryFromReceipt(entry = {}, { sessionId = null } = {}) {
@@ -537,7 +543,7 @@ export async function summarizeProofTrace({ rootDir, runId, signal, deadline, on
   };
 }
 
-export async function summarizeTrace({ rootDir, conversationStore, agentId, runId, includeToolOutput = false, maxOutputChars = 1000, includeRelatedWorkTrace = true, signal, deadline } = {}) {
+export async function summarizeTrace({ rootDir, agentDataRoot = null, conversationStore, agentId, runId, includeToolOutput = false, maxOutputChars = 1000, includeRelatedWorkTrace = true, workItemsCursor, requestedSessionId, signal, deadline } = {}) {
   if (!rootDir) throw new Error('rootDir is required');
   if (!runId) throw new Error('runId is required');
   if (!validTraceRunId(runId)) throw new Error('trace_run_id_invalid');
@@ -597,17 +603,22 @@ export async function summarizeTrace({ rootDir, conversationStore, agentId, runI
     ? { kind: 'tools', items: toolActivity.filter((item) => item.status === 'running') }
     : modelActivity ? { kind: 'model', items: [modelActivity] } : { kind: 'idle', items: [] };
   const resolvedSessionId = traceSessionId || sessionSummary?.sessionId || null;
-  const [workItems, authorityEvidence] = await archiveReadTasks([
-    readOptions => linkedWorkItems({ rootDir: traceRoot, runId, sessionId: resolvedSessionId, ...readOptions }),
-    readOptions => latestReceiptAuthorityEvidence({ conversationStore, agentId, runId, sessionId: resolvedSessionId, ...readOptions }),
+  if (requestedSessionId && resolvedSessionId && requestedSessionId !== resolvedSessionId) {
+    if (workItemsCursor) throw new Error('invalid_work_items_cursor');
+    return { runId, exists: false, workItems: [], workItemsNextCursor: null };
+  }
+  const [workPage, authorityEvidence] = await archiveReadTasks([
+    readOptions => linkedWorkItems({ rootDir: agentDataRoot || traceRoot, runId, agentId, requestedSessionId, workItemsCursor, sessionId: resolvedSessionId, ...readOptions }),
+    readOptions => latestReceiptAuthorityEvidence({ conversationStore, agentId, runId, sessionId: resolvedSessionId || requestedSessionId, ...readOptions }),
   ], options);
 
   let relatedWorkTrace = null;
   if (includeRelatedWorkTrace && !runId.endsWith('-work')) {
     const relatedRunId = `${runId}-work`;
     const related = await summarizeTrace({
-      rootDir: traceRoot,
+      rootDir: traceRoot, agentDataRoot,
       runId: relatedRunId,
+      requestedSessionId,
       conversationStore, agentId,
       includeToolOutput,
       maxOutputChars,
@@ -648,7 +659,7 @@ export async function summarizeTrace({ rootDir, conversationStore, agentId, runI
     authorityEvidence,
     sessionId: resolvedSessionId,
     session: sessionSummary,
-    workItems,
+    ...workPage,
     ...(includeToolOutput ? { toolOutput } : {}),
     ...(relatedWorkTrace ? { relatedWorkTrace } : {}),
   };

@@ -1,3 +1,4 @@
+import { flushSync } from 'react-dom';
 import { PersistentRunActivity } from './PersistentRunActivity';
 import type { PersistentActivity } from './persistentRun';
 import { McpAppCard } from './McpAppCard';
@@ -21,7 +22,16 @@ import {
 } from './chatTerminal';
 import { chatLiveStageLabel, type ChatLiveStage } from './chatLiveStage';
 import { ImagePreview } from '../../app/ImagePreview';
-import { cloneElement, isValidElement, memo, useEffect, useState } from 'react';
+import {
+  useId,
+  useRef,
+  useLayoutEffect,
+  cloneElement,
+  isValidElement,
+  memo,
+  useEffect,
+  useState,
+} from 'react';
 import type { HTMLAttributes, ReactNode, SyntheticEvent } from 'react';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import { markdownPlugins, MarkdownTable, MarkdownImage } from '../../app/markdownTables';
@@ -192,6 +202,10 @@ function markdownText(value: unknown) {
   return '';
 }
 
+function PartialNotice() {
+  return <div role="status">Partial reasoning · Display limit reached</div>;
+}
+
 function ProgressCard({
   items,
   live = false,
@@ -201,6 +215,8 @@ function ProgressCard({
   live?: boolean;
   status?: RunProgress['status'];
 }) {
+  items = items.filter((item) => !item.thoughtPartial || item.text);
+  if (!items.length) return null;
   const terminalLabel = status && status !== 'complete' ? ` · ${status}` : '';
   return (
     <details className={`run-progress${live ? ' live' : ''}`} open={live || status !== undefined}>
@@ -249,58 +265,6 @@ function avatarSource(value: string) {
   return /^(?:data:image\/[\w+.-]+;base64,|https?:\/\/|blob:|\/)/.test(value.trim())
     ? value.trim()
     : null;
-}
-
-export function LiveAssistantTurn({
-  name,
-  avatar,
-  progress,
-  activity,
-  answer,
-  stage,
-  persistentActivity,
-}: {
-  name: string;
-  avatar: string;
-  progress: ProgressEntry[];
-  activity?: ToolActivity;
-  answer: string;
-  stage?: ChatLiveStage;
-  persistentActivity?: PersistentActivity;
-}) {
-  const image = avatarSource(avatar);
-  return (
-    <article className="message agent live-assistant-turn">
-      <div className="message-avatar" aria-label={`${name} avatar`}>
-        {image ? <img src={image} alt="" /> : avatar}
-      </div>
-      <div className="message-content">
-        <small>{name.toUpperCase()} · NOW</small>
-        {persistentActivity && <PersistentRunActivity run={persistentActivity} />}
-        {activity && <ToolActivityCard activity={activity} live />}
-        {progress.length > 0 && <ProgressCard items={progress} live />}
-        {stage?.startsWith('compact') && (
-          <div className="live-waiting" role="status">
-            {chatLiveStageLabel(stage)}
-          </div>
-        )}
-        {answer ? (
-          <div className="message-bubble final-answer live-answer">
-            <Markdown>{answer}</Markdown>
-            <span className="stream-caret" aria-hidden="true" />
-          </div>
-        ) : (
-          !stage?.startsWith('compact') &&
-          !progress.length &&
-          !activity && (
-            <div className="live-waiting" role="status">
-              {chatLiveStageLabel(stage)}
-            </div>
-          )
-        )}
-      </div>
-    </article>
-  );
 }
 
 const MODEL_ERROR_TITLES = [
@@ -373,7 +337,8 @@ function MessageAttachment({
   agentId?: string;
   resolveAttachment?: AttachmentResolver;
 }) {
-  const isImage = /^image\/(?:png|jpeg|gif|webp)$/i.test(attachment.type);
+  const unavailable = attachment.expired === true || attachment.available === false;
+  const isImage = !unavailable && /^image\/(?:png|jpeg|gif|webp)$/i.test(attachment.type);
   const path = attachment.artifactPath;
   const [source, setSource] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
@@ -465,7 +430,8 @@ function MessageAttachment({
           <span>{attachment.name}</span>
         </span>
       )}
-      {(url || resolveAttachment) && (
+      {unavailable && <span role="status">{attachment.expired ? 'Expired' : 'Unavailable'}</span>}
+      {!unavailable && (url || resolveAttachment) && (
         <button
           type="button"
           onClick={download}
@@ -479,7 +445,7 @@ function MessageAttachment({
               : 'Download'}
         </button>
       )}
-      {downloadState === 'failed' && <span role="status">Download failed</span>}
+      {!unavailable && downloadState === 'failed' && <span role="status">Download failed</span>}
     </div>
   );
 }
@@ -598,7 +564,70 @@ function GeneratedArtifactCard({
   );
 }
 
+function MessageText({ text, foldable }: { text: string; foldable: boolean }) {
+  const id = useId();
+  const body = useRef<HTMLDivElement>(null);
+  const [long, setLong] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  useLayoutEffect(() => {
+    const node = body.current;
+    if (!node || !foldable || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(([entry]) => {
+      if (entry)
+        setLong(entry.contentRect.height > 12 * parseFloat(getComputedStyle(node).lineHeight) + 1);
+    });
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [foldable]);
+  const collapsed = foldable && long && !expanded;
+  return (
+    <>
+      <div
+        id={id}
+        className={collapsed ? 'message-preview' : undefined}
+        onFocusCapture={() => {
+          if (collapsed) setExpanded(true);
+        }}
+      >
+        <div className="message-text" ref={body}>
+          <Markdown>{text}</Markdown>
+        </div>
+      </div>
+      {foldable && long && (
+        <button
+          type="button"
+          className="message-fold"
+          aria-controls={id}
+          aria-expanded={expanded}
+          onClick={(event) => {
+            const panel = event.currentTarget.closest('.chat-messages');
+            const top = panel?.scrollTop;
+            flushSync(() => setExpanded(!expanded));
+            if (panel && top !== undefined) {
+              panel.scrollTop = top;
+              if (
+                expanded &&
+                event.currentTarget.getBoundingClientRect().bottom <
+                  panel.getBoundingClientRect().top
+              )
+                body.current?.scrollIntoView({ block: 'start' });
+              // Update follow-latest before the transcript resize observer runs.
+              panel.dispatchEvent(new Event('scroll'));
+            }
+          }}
+        >
+          {collapsed && <span aria-hidden="true">…</span>}
+          {expanded ? 'Show less' : 'Show more'}
+          <span aria-hidden="true">{expanded ? ' ⌃' : ' ⌄'}</span>
+        </button>
+      )}
+    </>
+  );
+}
+
 export const ChatMessage = memo(function ChatMessage({
+  foldable = false,
+  live,
   side,
   name,
   avatar,
@@ -607,6 +636,7 @@ export const ChatMessage = memo(function ChatMessage({
   activity,
   followThroughMinions,
   onOpenBackgroundMinion,
+  thoughtPartial,
   progress,
   streamedAnswer,
   report,
@@ -639,6 +669,8 @@ export const ChatMessage = memo(function ChatMessage({
   replyTo?: ChatReplyReference;
   replyTarget?: ChatReplyReference;
   onReply?: (reference: ChatReplyReference) => void;
+  foldable?: boolean;
+  live?: { stage?: ChatLiveStage; persistentActivity?: PersistentActivity };
   side: 'agent' | 'operator';
   name: string;
   avatar: string;
@@ -647,6 +679,7 @@ export const ChatMessage = memo(function ChatMessage({
   activity?: ToolActivity;
   followThroughMinions?: BackgroundMinion[];
   onOpenBackgroundMinion?: (child: BackgroundMinion) => void;
+  thoughtPartial?: boolean;
   progress?: RunProgress;
   streamedAnswer?: string;
   report?: ContextReport;
@@ -687,7 +720,9 @@ export const ChatMessage = memo(function ChatMessage({
   const sentQuote = replyTo?.entryId ? <ChatReplyQuote reference={replyTo} /> : null;
   const resultCount = followThroughMinions?.length ?? 0;
   return (
-    <article className={`message ${side}${hasTerminalError ? ' model-error-message' : ''}`}>
+    <article
+      className={`message ${side}${live ? ' live-assistant-turn' : ''}${hasTerminalError ? ' model-error-message' : ''}`}
+    >
       <div className="message-avatar" aria-label={`${name} avatar`}>
         {image ? <img src={image} alt="" /> : avatar}
       </div>
@@ -733,6 +768,7 @@ export const ChatMessage = memo(function ChatMessage({
           </section>
         ) : null}
         {streamedAnswer ? <StreamedAnswerCard text={streamedAnswer} /> : null}
+        {live?.persistentActivity && <PersistentRunActivity run={live.persistentActivity} />}
         {(activity || resultCount > 0) && (
           <ToolActivityCard
             activity={activity ?? {}}
@@ -751,14 +787,33 @@ export const ChatMessage = memo(function ChatMessage({
             ) : null}
           </ToolActivityCard>
         )}
+        {(thoughtPartial || progress?.items?.some((item) => item.thoughtPartial === true)) && (
+          <PartialNotice />
+        )}
         {progress?.items?.length ? (
-          <ProgressCard items={progress.items} status={progress.status} />
+          <ProgressCard live={Boolean(live)} items={progress.items} status={progress.status} />
         ) : null}
+        {live &&
+          (live.stage?.startsWith('compact') ||
+            (!text && !progress?.items.length && !activity)) && (
+            <div className="live-waiting" role="status">
+              {chatLiveStageLabel(live.stage)}
+            </div>
+          )}
         {hasTerminalError && terminal ? <TerminalErrorCard terminal={terminal} /> : null}
         {(text || report) && (
-          <div className="message-bubble final-answer">
+          <div
+            className={
+              live ? 'message-bubble final-answer live-answer' : 'message-bubble final-answer'
+            }
+          >
             {sentQuote}
-            {report ? <ContextCommandReport report={report} /> : <Markdown>{text}</Markdown>}
+            {report ? (
+              <ContextCommandReport report={report} />
+            ) : (
+              <MessageText text={text} foldable={foldable} />
+            )}
+            {live && <span className="stream-caret" aria-hidden="true" />}
           </div>
         )}
         {chatInput && side === 'operator' && (
@@ -805,7 +860,7 @@ export const ChatMessage = memo(function ChatMessage({
               Use in main conversation
             </button>
           )}
-        {(copyText || reply || actions) && (
+        {!live && (copyText || reply || actions) && (
           <div className="message-actions">
             {actions}
             {reply && (

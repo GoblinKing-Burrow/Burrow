@@ -1,3 +1,5 @@
+import { assertRequestBytes } from './request-resource-budgets.mjs';
+import { imageReference } from './mod-conversation-images.mjs';
 import { executeChatCommand } from './chat-command-execution.mjs';
 import { parseChatCommand, chatCommandResponse } from './chat-commands.mjs';
 import { commandText, contextMeterLines } from './chat-command-presentation.mjs';
@@ -10,7 +12,8 @@ import { randomUUID, createHash } from 'node:crypto';
 import path from 'node:path';
 import { searchSessionEvidence } from './session-search.mjs';
 import { rm } from 'node:fs/promises';
-import { persistChatAttachments, readAttachmentArtifact, ATTACHMENT_RETENTION_DAYS } from './attachment-store.mjs';
+import { validateArtifactRoot } from './artifact-root-validation.mjs';
+import { resolveAttachmentArtifact, persistChatAttachments, readAttachmentArtifact, ATTACHMENT_RETENTION_DAYS } from './attachment-store.mjs';
 import { prepareSessionTurnContext, compressContextForPromptPressure } from './context-preparation.mjs';
 import { normalizeModelReasoningEffort } from './config.mjs';
 import { createBackgroundLifecycle } from './background-lifecycle.mjs';
@@ -25,7 +28,8 @@ import { normalizeExternalTurnAttachments } from './mod-external-turn-attachment
 import { fictionalTranscriptIdentity } from './postgres-mod-conversation-store.mjs';
 
 const invalid = () => { throw new Error('mod_capability_input_invalid'); };
-const identity = (value, max = 128) => { if (typeof value !== 'string' || !value.trim() || value.length > max || !value.isWellFormed() || value.includes('\0')) invalid(); return value; };
+// OpenAPI maxLength counts Unicode code points. Bound allocation before counting.
+const identity = (value, max = 128, schemaLength = true) => { if (typeof value !== 'string' || value.length > max * 2 || !value.trim() || (schemaLength ? [...value].length : value.length) > max || !value.isWellFormed() || value.includes('\0')) invalid(); return value; };
 const text = value => { if (typeof value !== 'string') invalid(); return value; };
 function validate(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) invalid();
@@ -105,6 +109,7 @@ export function createModConversationService({ store, conversations, models, fet
   if (!store || !conversations || !models) throw new Error('mod_conversation_dependencies_required');
   const lifecycle = createBackgroundLifecycle({ name: 'mod_conversations', logger });
   const commandBarriers = new Map();
+  const dispatches = new Map();
   const controllers = new Map(), receipts = new Map(), deletedConversations = new Set();
   const attachmentWorkspace = (owner,id) => runtimeRoot ? path.join(runtimeRoot,'mod-conversation-artifacts',createHash('sha256').update(owner).digest('hex'),id) : null;
   const traceRoot = (owner,id) => attachmentWorkspace(owner,id) ? path.join(attachmentWorkspace(owner,id),'traces') : null;
@@ -143,7 +148,13 @@ export function createModConversationService({ store, conversations, models, fet
         prepared = await prepareSessionTurnContext(preparationOptions);
         prompt = fictionalConversationPrompt({conversation,turn:value,transcript:[],context:prepared.conversationContext,modelConfig:config,modelAdapter:adapter});
       }
-      if (prompt.budget.pressure==='blocked') throw new Error('mod_conversation_context_over_budget');
+      if (prompt.budget.capacityKnown && prompt.budget.estimatedTokens > prompt.budget.contextTokens) throw new Error('mod_conversation_context_over_budget');
+      const finalInput = modelInputForPlainTurn({promptMessages:prompt.modelMessages,attachments:value.attachments,modelConfig:config,modelAdapter:adapter});
+      try { assertRequestBytes({ messages: finalInput.messages }); }
+      catch (error) {
+        if (error.message === 'request_body_too_large') throw new Error('mod_conversation_request_body_too_large');
+        throw error;
+      }
       prompt.persistProviderTurn = messages => store.providerTurn(owner, value.conversationId, value.id, messages);
       const delta = type => async event => { signal.throwIfAborted(); await store.delta(owner, value.conversationId, value.id, { ...event, type }); };
       await store.delta(owner, value.conversationId, value.id, { type: 'context', budget: prompt.budget });
@@ -173,7 +184,38 @@ export function createModConversationService({ store, conversations, models, fet
   function launch(owner, value) {
     if (controllers.has(value.id) || deletedConversations.has(value.conversationId)) return;
     const controller = new AbortController(); controllers.set(value.id, controller);
-    void lifecycle.track(() => execute(owner, value, controller), 'dispatch').catch(() => {});
+    const done = lifecycle.track(() => execute(owner, value, controller), 'dispatch')
+      .catch(() => {}).finally(() => dispatches.delete(value.id));
+    dispatches.set(value.id, {conversationId:value.conversationId, controller, done});
+  }
+  // Match regular cleanup's file mtime cutoff, including unlimited retention.
+  async function availability(root, attachment, days) {
+    const file = root && await validateArtifactRoot(runtimeRoot,root)
+      ? await resolveAttachmentArtifact({agentWorkspaceRoot:root,artifactPath:attachment.artifactPath}) : null;
+    const timestamp = file?.stat.mtimeMs ?? Date.parse(attachment.storedAt);
+    const cutoff = Number.isFinite(timestamp) && days !== null ? timestamp + days * 86400000 : null;
+    const expired = cutoff !== null && cutoff <= Date.now();
+    return { available: Boolean(file) && !expired, expired, expiresAt: cutoff === null ? null : new Date(cutoff).toISOString() };
+  }
+  // Project copies only: execution and replay comparison still need originals.
+  async function projectImages(owner, id, result) {
+    if (!result) return;
+    let days;
+    async function row(item) {
+      if (!item?.attachments?.length) return item;
+      const attachments=[];
+      for (const attachment of item.attachments) {
+        const metadata = imageReference(attachment);
+        if (metadata === attachment) { attachments.push(attachment); continue; }
+        if (days === undefined) days = await getAttachmentRetentionDays();
+        attachments.push({...metadata, ...await availability(attachmentWorkspace(owner,id),attachment,days)});
+      }
+      return {...item, attachments};
+    }
+    for (const key of ['turn','input','activeAttempt']) if (result[key]) result[key]=await row(result[key]);
+    for (const key of ['items','queue']) if (Array.isArray(result[key])) {
+      for (const [index,item] of result[key].entries()) result[key][index]=await row(item);
+    }
   }
   async function submit(owner, input) {
     let payload;
@@ -245,7 +287,7 @@ export function createModConversationService({ store, conversations, models, fet
   }
   return Object.freeze({
     async request(owner, raw) {
-      identity(owner); const input = validate(raw);
+      identity(owner, 128, false); const input = validate(raw);
       const { operation, conversationId, turnId } = input;
       if (['create', 'submit', 'retry','admit','attempt','update','delete','import','command'].includes(operation) && lifecycle.stopped) throw new Error('mod_conversation_service_stopped');
       // Admission belongs to lifecycle drain. Request errors are normal outcomes.
@@ -270,6 +312,10 @@ export function createModConversationService({ store, conversations, models, fet
             const operator=await store.operatorInput(owner,conversationId,input.inputId,undefined,true);
             const attachment=operator.attachments.find(item=>item.id===input.attachmentId);
             if (!attachment) throw new Error('mod_conversation_not_found');
+            if (imageReference(attachment) !== attachment) {
+              const state = await availability(attachmentWorkspace(owner,conversationId),attachment,await getAttachmentRetentionDays());
+              if (!state.available) throw new Error('mod_conversation_not_found');
+            }
             const artifact=await readAttachmentArtifact({agentWorkspaceRoot:attachmentWorkspace(owner,conversationId),artifactPath:attachment.artifactPath,attachment});
             if (!artifact) throw new Error('mod_conversation_not_found');
             value={attachment:artifact};
@@ -282,16 +328,23 @@ export function createModConversationService({ store, conversations, models, fet
           else if (operation==='list') value=await store.inventory(owner,input);
           else if (operation==='update') { const {operation:op,conversationId:id,...patch}=input; value=await store.update(owner,conversationId,patch); }
           else if (operation==='delete') {
-            await store.owned(owner,conversationId);
+            // Only the store can authorize an original delete or a retry. Never
+            // derive a removal target from an unrecognized caller-supplied ID.
+            await store.delete(owner,conversationId);
             deletedConversations.add(conversationId);
-            let deletion;
-            try { deletion=await store.delete(owner,conversationId); }
-            catch(error) { deletedConversations.delete(conversationId); throw error; }
-            for (const id of deletion.interruptedAttemptIds) controllers.get(id)?.abort(new Error('conversation_deleted'));
+            const draining=[];
+            for (const dispatch of dispatches.values()) {
+              if (dispatch.conversationId!==conversationId) continue;
+              dispatch.controller.abort(new Error('conversation_deleted'));
+              draining.push(dispatch.done);
+            }
             for (const [id,receipt] of receipts) if (receipt.args[1]===conversationId) receipts.delete(id);
-            value={deleted:true};
+            await Promise.all(draining); // Trace finalizers can recreate the workspace.
             const workspace=attachmentWorkspace(owner,conversationId);
-            if (workspace) await rm(workspace,{recursive:true,force:true});
+            if (!workspace || !await validateArtifactRoot(runtimeRoot,workspace,{missing:true})) throw new Error('mod_conversation_cleanup_unavailable');
+            await rm(workspace,{recursive:true,force:true});
+            await store.finishCleanup(owner,conversationId);
+            value={deleted:true};
           }
           else if (operation === 'read') value = { conversation: await store.owned(owner, conversationId) };
           else if (operation === 'turns' || operation === 'deltas' || operation==='history') value = await store.page(owner, conversationId, { ...input, turnId });
@@ -304,6 +357,7 @@ export function createModConversationService({ store, conversations, models, fet
               receipts.delete(turnId);
             } else value = { turn: await flush(turnId) || current };
           }
+          if (conversationId && operation !== 'attachment') await projectImages(owner,conversationId,value);
           return { value };
         } catch (error) { return { error }; }
       }, 'request');

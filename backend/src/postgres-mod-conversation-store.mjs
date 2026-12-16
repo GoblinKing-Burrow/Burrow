@@ -1,6 +1,8 @@
+import { imageReference } from './mod-conversation-images.mjs';
 import { createPublicThoughtState, retainPublicThoughtDelta } from './public-thought-segments.mjs';
 import { randomUUID } from 'node:crypto';
 import { createChatTurnRunId } from './chat-turn-run-id.mjs';
+import { comparableAttachments } from './attachment-comparison.mjs';
 import { isDeepStrictEqual } from 'node:util';
 import { normalizePostgresPool, withPostgresTransaction, postgresTransactionContext } from './postgres-foundation.mjs';
 import { appendRuntimeProviderTurn } from './runtime-session-writer.mjs';
@@ -61,8 +63,16 @@ const turn = row => row && ({ id: row.id, conversationId: row.conversation_id, .
   runId: row.run_id, status: row.status, answerText: row.answer_text, thoughtText: row.thought_text ?? '', thoughtModelCall: row.thought_model_call ?? null, thoughtSegments: row.thought_segments ?? [], error: row.error,
   createdAt: row.created_at, updatedAt: row.updated_at });
 const missing = () => { throw new Error('mod_conversation_not_found'); };
-const canonicalInput = value => ({ ...value, attachments: value.attachments.map(({ id, artifactPath, storedAt, size, ...rest }) => rest) });
+const canonicalInput = value => ({ ...value, attachments: comparableAttachments(value.attachments).map(({ id, artifactPath, storedAt, size, ...rest }) => rest) });
 const same = (a, b) => { if (!isDeepStrictEqual(a, b)) throw new Error('mod_conversation_idempotency_conflict'); };
+
+// Only internal table names. No BIGINT value can stand above every legal sequence.
+function reversePage(pool, table, id, cursor, limit) {
+  const query = `SELECT * FROM ${table} WHERE conversation_id=$1`;
+  return cursor === undefined
+    ? pool.query(`${query} ORDER BY sequence DESC LIMIT $2`, [id, limit + 1])
+    : pool.query(`${query} AND sequence<$2::bigint ORDER BY sequence DESC LIMIT $3`, [id, cursor, limit + 1]);
+}
 
 export class PostgresModConversationStore {
   constructor({ pool, clock = () => new Date().toISOString() }) { this.pool = normalizePostgresPool(pool); this.clock = clock; }
@@ -197,7 +207,9 @@ export class PostgresModConversationStore {
       await this.owned(owner,id,client,true);
       const prior = await client.query('SELECT * FROM mod_conversation_imports WHERE conversation_id=$1',[id]);
       if (prior.rows.length) {
-        same(prior.rows[0].idempotency_key,key); same(prior.rows[0].request,entries);
+        same(prior.rows[0].idempotency_key,key);
+        const comparable = entry => ({ ...entry, attachments: comparableAttachments(entry.attachments) });
+        same(prior.rows[0].request.map(comparable), entries.map(comparable));
         return {importedCount:entries.length,replayed:true};
       }
       const existing = await client.query(`SELECT 1 FROM mod_conversation_inputs WHERE conversation_id=$1
@@ -216,7 +228,7 @@ export class PostgresModConversationStore {
         await client.query('INSERT INTO mod_conversation_import_entries(id,conversation_id,entry) VALUES($1,$2,$3)',[entryId,id,JSON.stringify(projected)]);
         if (original.role==='user') await client.query('INSERT INTO mod_conversation_inputs(id,conversation_id,input,created_at) VALUES($1,$2,$3,$4)',[entryId,id,JSON.stringify({message:original.content,attachments,...(original.speakerId!==undefined?{speakerId:original.speakerId}:{}),sourceId:original.sourceId}),original.createdAt]);
         await sessions.append({...scope,idempotencyKey:entryId,entry:{id:entryId,type:'message',role:original.role,content:original.content,ts:original.createdAt,visibility:'chat',entersPrompt:true,
-          metadata:{attachments,sourceId:original.sourceId,imported:true,...(original.speakerId!==undefined?{speakerId:original.speakerId}:{})}}});
+          metadata:{attachments:attachments.map(imageReference),sourceId:original.sourceId,imported:true,...(original.speakerId!==undefined?{speakerId:original.speakerId}:{})}}});
       }
       return {importedCount:entries.length,replayed:false};
     });
@@ -225,7 +237,9 @@ export class PostgresModConversationStore {
     await this.owned(owner,id);
     const reverse=direction==='reverse';
     const table=operation==='inputs'?'mod_conversation_inputs':'mod_conversation_import_entries';
-    const result=await this.pool.query(`SELECT * FROM ${table} WHERE conversation_id=$1 AND sequence${reverse?'<':'>'}$2::bigint ORDER BY sequence ${reverse?'DESC':'ASC'} LIMIT $3`,[id,cursor || (reverse?'9223372036854775807':'0'),limit+1]);
+    const result = reverse
+      ? await reversePage(this.pool, table, id, cursor, limit)
+      : await this.pool.query(`SELECT * FROM ${table} WHERE conversation_id=$1 AND sequence>$2::bigint ORDER BY sequence ASC LIMIT $3`, [id, cursor || '0', limit + 1]);
     const rows=result.rows.slice(0,limit),hasMore=result.rows.length>limit;
     return {items:rows.map(row=>operation==='inputs'?{id:row.id,conversationId:id,...row.input,createdAt:row.created_at}:row.entry),hasMore,
       nextCursor:reverse?(hasMore?String(rows.at(-1).sequence):null):String(rows.at(-1)?.sequence || cursor || '0')};
@@ -246,7 +260,7 @@ export class PostgresModConversationStore {
     await client.query('INSERT INTO agent_identity_registry(agent_id,archived) VALUES($1,false) ON CONFLICT DO NOTHING', [fictionalTranscriptIdentity(owner,id).agentId]);
     const sessions = new PostgresSessionStore({ pool: postgresTransactionContext(client) });
     await sessions.append({ ...fictionalTranscriptIdentity(owner,id), idempotencyKey:inputId,
-      entry:{ id:inputId,type:'message',role:'user',content:input.message,runId,ts:now,visibility:'chat',entersPrompt:true,metadata:{attachments:input.attachments} } });
+      entry:{ id:inputId,type:'message',role:'user',content:input.message,runId,ts:now,visibility:'chat',entersPrompt:true,metadata:{attachments:input.attachments.map(imageReference)} } });
   }
   async inventory(owner, {cursor = '',limit = 50} = {}) {
     const result = await this.pool.query('SELECT * FROM mod_conversations WHERE owner_mod_id=$1 AND id>$2 ORDER BY id LIMIT $3', [owner,cursor,limit+1]);
@@ -275,9 +289,20 @@ export class PostgresModConversationStore {
       return {conversation:value,boundary,activeAttempt:attempts.find(row=>row.status==='running') || null,queue:attempts.filter(row=>row.status==='queued'),turnCursor:String(cursor.rows[0].cursor),inputCursor:String(inputTail.rows[0].cursor),importCursor:String(importTail.rows[0].cursor)};
     });
   }
+  async finishCleanup(owner,id) {
+    await this.pool.query('DELETE FROM mod_conversation_cleanup WHERE owner_mod_id=$1 AND conversation_id=$2',[owner,id]);
+  }
   async delete(owner,id) {
     return withPostgresTransaction(this.pool,async client => {
-      await this.owned(owner,id,client,true);
+      // A concurrent delete can commit while we wait for the conversation
+      // lock. Check for its durable intent in a fresh statement afterwards.
+      const owned=await client.query('SELECT 1 FROM mod_conversations WHERE owner_mod_id=$1 AND id=$2 FOR UPDATE',[owner,id]);
+      if (!owned.rows.length) {
+        const intent=await client.query('SELECT 1 FROM mod_conversation_cleanup WHERE owner_mod_id=$1 AND conversation_id=$2',[owner,id]);
+        if (!intent.rows.length) missing();
+        return { interruptedAttemptIds:[] };
+      }
+      await client.query('INSERT INTO mod_conversation_cleanup(owner_mod_id,conversation_id) VALUES($1,$2)',[owner,id]);
       const pending=await client.query("SELECT id FROM mod_conversation_turns WHERE conversation_id=$1 AND status IN ('queued','running')",[id]);
       await client.query('DELETE FROM mod_conversation_deltas WHERE turn_id IN (SELECT id FROM mod_conversation_turns WHERE conversation_id=$1)',[id]);
       await client.query('DELETE FROM mod_conversation_turns WHERE conversation_id=$1',[id]);
@@ -287,7 +312,7 @@ export class PostgresModConversationStore {
       await client.query('DELETE FROM mod_conversation_commands WHERE conversation_id=$1',[id]);
       await new PostgresSessionStore({pool:postgresTransactionContext(client)}).deleteSession(fictionalTranscriptIdentity(owner,id));
       await client.query('DELETE FROM mod_conversations WHERE id=$1',[id]);
-      return {deleted:true,interruptedAttemptIds:pending.rows.map(row=>row.id)};
+      return {interruptedAttemptIds:pending.rows.map(row=>row.id)};
     });
   }
   async submit(owner, id, key, input, persist = async value => value) {
@@ -421,7 +446,7 @@ export class PostgresModConversationStore {
     await this.owned(owner, id);
     if (turnId) await this.status(owner, id, turnId);
     if (operation === 'history') {
-      const result = await this.pool.query('SELECT * FROM mod_conversation_turns WHERE conversation_id=$1 AND sequence<$2::bigint ORDER BY sequence DESC LIMIT $3',[id,cursor || '9223372036854775807',limit+1]);
+      const result = await reversePage(this.pool, 'mod_conversation_turns', id, cursor, limit);
       const rows=result.rows.slice(0,limit),hasMore=result.rows.length>limit;
       return {items:await this.projectTurns(rows),nextCursor:hasMore?String(rows.at(-1).sequence):null,hasMore};
     }

@@ -1,3 +1,8 @@
+import { remoteHostId } from './execution-host-identity.mjs';
+import { admitPrompt, admissionAdapter } from './prompt-admission.mjs';
+import { reviewerInput } from './calling-thread-evidence.mjs';
+import { MOD_MINION_HARNESSES as HARNESSES } from './mod-minions.mjs';
+import { workerThreadView } from './calling-thread-grants.mjs';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { MODEL_REASONING_EFFORT_VALUES, resolveModelConfig } from './config.mjs';
@@ -18,19 +23,12 @@ import { remoteExecutionTarget } from './process-execution-router.mjs';
 import { resolveRemoteTarget } from './subagent-spawn-execution.mjs';
 import { createSubagentRecord, updateSubagentStatus } from './subagent-store.mjs';
 import { finishSubagentChildSession, startSubagentChildSession, subagentChildSessionId } from './subagent-session.mjs';
-import { runSpawnSubagentChild } from './subagent-worker-runner.mjs';
+import { initialChildRequest, runSpawnSubagentChild } from './subagent-worker-runner.mjs';
 
-const HARNESSES = ['burrow', 'codex', 'claude', 'gemini', 'antigravity'];
+
 const VALIDATORS = { codex: validateCodexModelSelection, claude: validateClaudeModelSelection,
   gemini: validateGeminiModelSelection, antigravity: validateAntigravityModelSelection };
 const DISCOVER = { codex: discoverCodexExecutable, claude: discoverClaudeExecutable, gemini: discoverGeminiExecutable };
-
-function remoteHostId(id) {
-  if (typeof id !== 'string' || id.length > 256 || !id.trim() || id !== id.trim()) return null;
-  const colon = id.indexOf(':');
-  if (colon < 1 || colon === id.length - 1) return null;
-  return { providerId: id.slice(0, colon), targetId: id.slice(colon + 1) };
-}
 
 function supportedEfforts(harness, model) {
   // Only Burrow and Codex implement explicit effort control.
@@ -122,6 +120,9 @@ export function createModMinionBridgeRuntime({ stores, runtimeRoot, executionPro
     return { hosts, discovery };
   }
 
+  // Request metadata belongs to this catalog snapshot only. Never expose
+  // credentials or connection details via the Mod catalog.
+  const capacities = new WeakMap();
   async function catalog({ executionHostIds = [] } = {}) {
     const settings = await readMinionSettings(stores.metadata, null);
     const rows = await stores.models.list();
@@ -138,7 +139,11 @@ export function createModMinionBridgeRuntime({ stores, runtimeRoot, executionPro
         const models = [];
         for (const model of connection.models || []) {
           if (await eligiblePair(stores.models, id, connection, model)) {
-            models.push({ id: model.id, name: model.name || model.id, reasoningEfforts: supportedEfforts(id, model) });
+            const entry = { id: model.id, name: model.name || model.id, reasoningEfforts: supportedEfforts(id, model) };
+            models.push(entry);
+            capacities.set(entry, { model: model.id, provider: connection.provider, api: connection.apiType,
+              baseUrl: connection.baseUrl, contextWindow: model.contextWindow, contextTokens: model.contextTokens,
+              maxTokens: model.maxTokens, outputTokens: model.outputTokens, maxDepth: settings.maxDepth });
           }
         }
         if (models.length) connections.push({ id: connection.id, name: connection.name || connection.provider || connection.id, models });
@@ -148,6 +153,17 @@ export function createModMinionBridgeRuntime({ stores, runtimeRoot, executionPro
         available: blockers.length === 0, blockers, connections });
     }
     return { harnesses, hosts, discovery };
+  }
+
+  function preflight(payload, config, reviewerView, minionDepth) {
+    if (payload.harness === 'burrow') {
+      const request = initialChildRequest({ ...payload, reviewerView, minionDepth });
+      admitPrompt({ config, request, adapter: admissionAdapter(config) });
+      return;
+    }
+    const instruction = payload.harness === 'antigravity' ? 'Do not commit changes.' : 'Do not commit changes unless explicitly permitted: false.';
+    const prompt = `Working directory: ${payload.target.root}\n${instruction}\nReturn readable Markdown findings and disclose verification gaps.\n\n${payload.task}`;
+    admitPrompt({ config, request: { prompt: prompt + reviewerInput(reviewerView) } });
   }
 
   function validate(payload, current) {
@@ -162,16 +178,20 @@ export function createModMinionBridgeRuntime({ stores, runtimeRoot, executionPro
     if (payload.reasoningEffort !== null && !model.reasoningEfforts.includes(payload.reasoningEffort)) {
       throw new Error('mod_minion_reasoning_effort_unsupported');
     }
+    const config = capacities.get(model);
+    if (config) preflight(payload, config, null, { depth: 1, maxDepth: config.maxDepth });
     return true;
   }
 
-  async function execute(payload, { signal, jobId, ownerModId, idempotencyKey }) {
-    validate(payload, await catalog({ executionHostIds: [payload.executionHostId] }));
+  async function execute(payload, { signal, jobId, claimToken, ownerModId, idempotencyKey }) {
+    const current = await catalog({ executionHostIds: [payload.executionHostId] });
+    validate(payload, current);
+    const selectedModel = current.harnesses.find(h => h.id === payload.harness).connections
+      .find(c => c.id === payload.connectionId).models.find(m => m.id === payload.model);
     let reviewerView;
     if (payload.callingThreadEvidenceRef) {
-      const match = /^auditor:([a-f0-9]{64}):.+$/s.exec(idempotencyKey);
-      if (ownerModId !== 'burrow-auditor' || !match) throw new Error('mod_calling_thread_evidence_unavailable');
-      reviewerView = (await stores.minions.readThreadView(payload.callingThreadEvidenceRef, match[1]))?.view_text;
+      reviewerView = await workerThreadView({ jobId, claimToken,
+        ownerModId, key: idempotencyKey, payload, db: stores.minions, readAssignment: stores.readThreadAssignment });
       if (!reviewerView) throw new Error('mod_calling_thread_evidence_unavailable');
     }
     const selection = { connectionId: payload.connectionId, model: payload.model };
@@ -187,6 +207,7 @@ export function createModMinionBridgeRuntime({ stores, runtimeRoot, executionPro
       }
     }
     const remote = payload.executionHostId === 'local' ? null : remoteHostId(payload.executionHostId);
+    if (payload.executionHostId !== 'local' && !remote) throw new Error('mod_minion_execution_host_unavailable');
     const controller = remote && executionProviders?.get?.(remote.providerId);
     if (remote && (!controller || typeof controller.describeHost !== 'function')) throw new Error('mod_minion_execution_host_unavailable');
     const processTarget = remote ? remoteExecutionTarget(remote.providerId, remote.targetId) : { kind: 'local' };
@@ -209,6 +230,9 @@ export function createModMinionBridgeRuntime({ stores, runtimeRoot, executionPro
     });
     const target = remote ? await resolveRemoteTarget(payload.target, executionContext, jobId, signal)
       : await resolveExecutionTarget(payload.target);
+    // Frozen speech is only readable after the authorized claim. Recheck
+    // with it and the resolved target before starting any harness.
+    preflight({ ...payload, target }, payload.harness === 'burrow' ? modelConfig : capacities.get(selectedModel), reviewerView, minionDepth);
     const id = jobId;
     const childSessionId = subagentChildSessionId(id);
     const traceDir = path.join(runtimeRoot, 'subagents', id, 'trace');
@@ -261,6 +285,7 @@ export function createModMinionBridgeRuntime({ stores, runtimeRoot, executionPro
     }
   }
   execute.validate = validate;
-  execute.supportsCallingThreadEvidence = typeof stores.minions?.readThreadView === 'function';
+  execute.supportsCallingThreadEvidence = typeof stores.minions?.readThreadView === 'function' &&
+    typeof stores.minions?.describeThreadView === 'function' && typeof stores.minions?.readClaim === 'function' && typeof stores.readThreadAssignment === 'function';
   return Object.freeze({ catalog, validate, execute });
 }

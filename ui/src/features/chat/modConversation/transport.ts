@@ -40,17 +40,18 @@ export function publicThoughtModelCall(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 }
 
-type PublicThoughtSegment = { modelCall: number | null; text: string };
+type PublicThoughtSegment = { thoughtPartial?: boolean; modelCall: number | null; text: string };
 
 export function fictionThoughtEntries(
   segments: PublicThoughtSegment[],
   turn: FictionAttempt,
 ): ProgressEntry[] {
-  return segments.flatMap(({ text, modelCall }, index) =>
-    text
+  return segments.flatMap(({ text, modelCall, thoughtPartial }, index) =>
+    text || thoughtPartial === true
       ? [
           {
             id: `${turn.id}:thought:${index}`,
+            ...(thoughtPartial === true ? { thoughtPartial: true } : {}),
             text,
             ts: turn.createdAt,
             status: 'streaming' as const,
@@ -468,7 +469,10 @@ export class FictionConversation {
         segments: [],
       };
       const page = await this.call<{
-        items: { sequence: string; event: { type: string; delta?: string; modelCall?: unknown } }[];
+        items: {
+          sequence: string;
+          event: { type: string; delta?: string; thoughtPartial?: boolean; modelCall?: unknown };
+        }[];
         nextCursor: string;
       }>('deltas', { turnId: attempt.id, cursor: live.cursor });
       for (const { event } of page.items) {
@@ -482,6 +486,7 @@ export class FictionConversation {
           if (live.segments.at(-1)?.modelCall !== modelCall)
             live.segments.push({ modelCall, text: '' });
           live.segments.at(-1)!.text += event.delta;
+          if (event.thoughtPartial === true) live.segments.at(-1)!.thoughtPartial = true;
         }
       }
       live.cursor = page.nextCursor;
@@ -572,9 +577,7 @@ export class FictionConversation {
             chatResultVersion: 2,
             terminalStatus: terminalStatus(turn.status),
             ...(progress ? { progress } : {}),
-            ...(turn.error
-              ? { modelFailure: { origin: 'unknown', code: turn.error, retryable: true } }
-              : {}),
+            ...(turn.error ? { modelFailure: conversationFailure(turn.error) } : {}),
           },
         });
       }
@@ -595,6 +598,8 @@ export class FictionConversation {
 export type FictionIllustration = {
   id: string;
   afterTurnId?: string;
+  /** Exact suffix of the linked assistant speech to omit from display only. */
+  displaySuffixToHide?: string;
   speakerId: string;
   createdAt: string;
   status: 'pending' | 'completed' | 'failed';
@@ -635,6 +640,20 @@ export function withIllustrations(
     const parent = card.afterTurnId ? result.findIndex((turn) => turn.id === card.afterTurnId) : -1;
     // Do not show a new illustration for an older Core page before its speech is loaded.
     if (card.afterTurnId && parent < 0) continue;
+    const suffix = card.displaySuffixToHide;
+    const speech = result[parent];
+    if (
+      typeof suffix === 'string' &&
+      suffix.length > 0 &&
+      speech?.type === 'message' &&
+      speech.role === 'assistant' &&
+      turns.includes(speech) &&
+      typeof speech.content === 'string' &&
+      speech.content.endsWith(suffix)
+    ) {
+      // Only original turns qualify: multiple cards cannot progressively trim speech.
+      result[parent] = { ...speech, content: speech.content.slice(0, -suffix.length) };
+    }
     const insertion =
       parent >= 0 ? parent + 1 : result.findIndex((turn) => (turn.ts ?? '') > card.createdAt);
     result.splice(insertion < 0 ? result.length : insertion, 0, projectedCards[index]);
@@ -657,3 +676,13 @@ export type FictionChatOptions = {
     idempotencyKey: string;
   }) => Promise<unknown>;
 };
+
+function conversationFailure(code: string) {
+  const message =
+    code === 'mod_conversation_context_over_budget'
+      ? 'Message saved. The conversation exceeds the model’s context window.'
+      : code === 'mod_conversation_request_body_too_large'
+        ? 'Message saved. The assembled conversation is too large to send.'
+        : undefined;
+  return { origin: 'unknown' as const, code, retryable: true, message };
+}

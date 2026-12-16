@@ -337,6 +337,7 @@ export type SessionToolActivity = {
   }>;
 };
 export type ProgressEntry = {
+  thoughtPartial?: boolean;
   id: string;
   text: string;
   ts: string;
@@ -421,6 +422,7 @@ export type PersistentRun = {
 };
 
 export type ActiveChatRun = MinionAncestry & {
+  thoughtPartial?: boolean;
   persistent?: PersistentRun | null;
   lane?: 'main' | 'side_question';
   inputId?: string | null;
@@ -482,6 +484,8 @@ export type ActiveChatRunsResponse = {
 };
 
 export type SessionAttachment = {
+  available?: boolean;
+  expired?: boolean;
   index?: number;
   name: string;
   type: string;
@@ -518,6 +522,7 @@ export type SessionTurn = {
   ts?: string;
   runId?: string | null;
   metadata?: {
+    thoughtPartial?: boolean;
     replyTo?: ChatReplyReference;
     source?: 'workflow-event';
     completionEvent?: WorkflowCompletionEvent | null;
@@ -933,7 +938,13 @@ export async function parseApiResponse<T>(response: Response): Promise<T> {
   ) {
     const structured =
       body && typeof body === 'object'
-        ? (body as { error?: unknown; message?: unknown; code?: unknown })
+        ? (body as {
+            error?: unknown;
+            message?: unknown;
+            code?: unknown;
+            requestedImages?: unknown;
+            maxImages?: unknown;
+          })
         : undefined;
     const rawError = structured?.error;
     const nested =
@@ -958,6 +969,16 @@ export async function parseApiResponse<T>(response: Response): Promise<T> {
     // Preserve explicit structured details for API consumers, never a raw body excerpt.
     if (nested?.details !== undefined && JSON.stringify(nested.details).length <= 4096)
       error.details = nested.details;
+    if (
+      code === 'reference_image_limit_exceeded' &&
+      Number.isInteger(structured?.requestedImages) &&
+      Number.isInteger(structured?.maxImages)
+    ) {
+      error.details = {
+        requestedImages: structured?.requestedImages,
+        maxImages: structured?.maxImages,
+      };
+    }
     error.status = response.status;
     throw error;
   }

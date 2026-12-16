@@ -1,8 +1,10 @@
+import { TRAVERSAL_RECEIPT_ROWS } from './search-match-receipt.mjs';
+import { createHash } from 'node:crypto';
 import { selectOperationExecutionContext } from './operation-execution-context.mjs';
 import { resolveRemotePath } from './remote-execution-path.mjs';
 import { redactText } from './redaction.mjs';
 import { runExec } from './harness/exec.mjs';
-import { createProcessExecutionRouter, resolveProcessExecutionTarget } from './process-execution-router.mjs';
+import { createProcessExecutionRouter, processOperationId, resolveProcessExecutionTarget } from './process-execution-router.mjs';
 import { createNativeFilesystemExecutionRouter, resolveNativeFilesystemExecutionTarget } from './native-filesystem-execution-router.mjs';
 import { readFileEnvelope } from './harness/read-file.mjs';
 import { writeFileEnvelope } from './harness/write-file.mjs';
@@ -43,6 +45,24 @@ export function createNativeToolExecutor({ executionContext = null, executionRoo
   });
   const executeFilesystem = async (action, args) => {
     const target = resolveNativeFilesystemExecutionTarget(executionContext || {});
+    const traversal = action.tool === 'files_find' || action.tool === 'files_search';
+    const unsupported = { tool: action.tool, ok: false, error: 'traversal_cursor_unsupported', dirPath: args.dirPath };
+    if (traversal && action.cursor != null) {
+      if (target.kind !== 'remote') return withExecutionProvenance(unsupported, target, executionContext, action.toolCallId);
+      args.cursor = action.cursor;
+    }
+    // A separate hint keeps legacy gateways' non-paginated limits unchanged.
+    if (traversal && target.kind === 'remote') {
+      const requested = action.tool === 'files_find' ? args.maxEntries : args.maxMatches;
+      if (!(requested > 0 && Number.isSafeInteger(requested) && requested <= TRAVERSAL_RECEIPT_ROWS)) {
+        args.receiptPageSize = TRAVERSAL_RECEIPT_ROWS;
+      }
+    }
+    if (traversal && target.kind === 'remote' && (agentId || sessionId || resolvedConversationId)) {
+      args.traversalScope = createHash('sha256').update(JSON.stringify([
+        agentId, sessionId, resolvedConversationId, target.providerId, target.targetId, executionContext?.selectedExecutionTargetId,
+      ])).digest('hex');
+    }
     const result = await routeFilesystem({ target, operation: { tool: action.tool, arguments: args } }, {
       parentRunId: executionContext?.parentRunId || traceLogger?.runId,
       toolCallId: action.toolCallId,
@@ -52,7 +72,9 @@ export function createNativeToolExecutor({ executionContext = null, executionRoo
       traceContext: executionContext?.traceContext || null,
       abortSignal,
     });
-    const receipt = withExecutionProvenance(result, target, executionContext, action.toolCallId);
+    // A legacy provider may ignore an unknown argument and return page one.
+    const ignored = traversal && action.cursor != null && result?.ok && typeof result.hasMore !== 'boolean';
+    const receipt = withExecutionProvenance(ignored ? { ...unsupported, operationId: result.operationId } : result, target, executionContext, action.toolCallId);
     // Relative receipt paths belong to the workspace used for this dispatch.
     return target.kind === 'remote' && receipt ? { ...receipt, workspaceRoot: executionRoot } : receipt;
   };
@@ -73,6 +95,41 @@ export function createNativeToolExecutor({ executionContext = null, executionRoo
     }
     if (action.tool === 'shell_exec') {
       const target = resolveProcessExecutionTarget(executionContext || {});
+      const assignmentId = executionContext?.selectedExecutionTargetId || executionContext?.defaultExecutionTargetId;
+      const matches = row => row?.id === assignmentId && row?.kind === 'remote' && row.providerId === target.providerId && row.targetId === target.targetId;
+      const assignment = executionContext?.executionTargets?.find(matches);
+      const caller = executionContext?.agentId;
+      const session = executionContext?.sessionId;
+      const outputCaller = assignment && typeof caller === 'string' && caller && typeof session === 'string' && session && (!agentId || caller === agentId) && (!sessionId || session === sessionId)
+        ? createHash('sha256').update(JSON.stringify([caller, session, assignmentId, target.providerId, target.targetId, assignment.workspaceRoot])).digest('hex') : null;
+      if (action.outputRead !== undefined) {
+        // A page lookup is never a dispatch, retry, or a local shell fallback.
+        const { operationId, stream, offsetBytes = 0, maxBytes = 16384 } = action.outputRead || {};
+        const controller = executionContext?.processExecutionController;
+        const authorized = async () => {
+          const current = await executionContext.resolveAgentRuntime(caller);
+          return current?.agentId === caller && current.executionTargets?.some(row => matches(row) && row.workspaceRoot === assignment.workspaceRoot)
+            && current.executionProviders?.get(target.providerId) === controller && !abortSignal?.aborted;
+        };
+        let receipt = { operationId, status: 'unavailable' };
+        try {
+          if (outputCaller && controller?.readProcessOutput && !action.command && !action.cwd && !Object.keys(action.protectedBindings || {}).length
+            && /^shell-[a-f0-9]{24}$/.test(operationId) && ['stdout', 'stderr'].includes(stream)
+            && Number.isSafeInteger(offsetBytes) && offsetBytes >= 0 && Number.isSafeInteger(maxBytes)
+            && maxBytes >= 4 && maxBytes <= 16384 && await authorized()) {
+            const page = await controller.readProcessOutput({ targetId: target.targetId, operationId, stream, offsetBytes, maxBytes, outputCaller });
+            if (page?.operationId === operationId && await authorized()) {
+              if (['expired', 'unavailable'].includes(page.status)) receipt = { operationId, status: page.status, reason: page.reason };
+              else if (['complete', 'partial'].includes(page.status) && page.stream === stream && page.offsetBytes === offsetBytes
+                && typeof page.text === 'string' && Buffer.byteLength(page.text) <= maxBytes) receipt = page;
+            }
+          }
+        } catch { /* unavailable, including revocation or provider replacement */ }
+        const { text: content, ...outputReceipt } = receipt;
+        const ok = typeof content === 'string';
+        return { result: withExecutionProvenance({ tool: 'shell_exec', ok, operationId, outputReceipt,
+          ...(ok ? { content } : { error: `output_${receipt.status}` }) }, target, executionContext, action.toolCallId) };
+      }
       const cwd = action.cwd && target.kind === 'local' ? path.resolve(action.cwd) : action.cwd || executionRoot;
       const traceDetails = {
         command: redactText(action.command).slice(0, 2000),
@@ -136,12 +193,17 @@ export function createNativeToolExecutor({ executionContext = null, executionRoo
         localExecute: runExec,
         remoteController: executionContext?.processExecutionController || null,
       });
+      // Compute before dispatch: even a lost terminal response has a locator.
+      const parentRunId = executionContext?.parentRunId || traceLogger?.runId;
+      const locator = outputCaller && parentRunId && action.toolCallId
+        ? processOperationId({ parentRunId, toolCallId: action.toolCallId }) : null;
       let result;
       try {
         result = await routeProcess({ target, process, protectedBindings: action.protectedBindings,
           ...(target.kind === 'remote' && protectedInput.bindings.length ? { protectedValues: protectedInput.env, protectedBindingMetadata: protectedInput.bindings } : {}) }, {
           parentRunId: executionContext?.parentRunId || traceLogger?.runId,
           toolCallId: action.toolCallId,
+          ...(outputCaller ? { outputCaller } : {}),
           workspaceRoot: executionRoot,
           telemetry: executionContext?.telemetry || null,
           traceContext: executionContext?.telemetry?.traceContextForTool?.(executionContext?.parentRunId || traceLogger?.runId, action.toolCallId) || executionContext?.traceContext || null,
@@ -150,6 +212,12 @@ export function createNativeToolExecutor({ executionContext = null, executionRoo
       } catch (error) {
         const code = typeof error?.code === 'string' ? error.code : /^remote_process_controller_unavailable$/.test(error?.message) ? error.message : 'process_dispatch_failed';
         result = { tool: 'shell_exec', ok: false, command: action.command, cwd: process.cwd, error: code, failureClass: 'tool_dispatch_failed' };
+      }
+      if (locator) {
+        result = { ...result, operationId: locator, outputReceipt: {
+          ...(result.outputReceipt || { status: 'unavailable', reason: result.failureClass ? 'outcome_unknown' : 'unsupported' }),
+          operationId: locator,
+        } };
       }
       if (protectedInput.bindings.length) result.protectedBindings = protectedInput.bindings;
       result = withExecutionProvenance(result, target, executionContext, action.toolCallId);

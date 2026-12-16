@@ -5,7 +5,7 @@ import { executeWorkflowFollowThroughTool, WORKFLOW_FOLLOW_THROUGH_TOOLS } from 
 import { executeTaskWorkflowWaitTool } from './task-workflow-wait-tools.mjs';
 import { createCompletionEventSettings } from './completion-event-settings.mjs';
 import { createNativeToolExecutor } from './native-tool-executor.mjs';
-import { REFERENCE_IMAGE_ATTACHMENT_PREFIX, OPERATOR_REFERENCE_IMAGE_ATTACHMENT_PREFIX } from './postgres-agent-reference-image-store.mjs';
+import { SHEET_PREFIX, REFERENCE_IMAGE_ATTACHMENT_PREFIX, OPERATOR_REFERENCE_IMAGE_ATTACHMENT_PREFIX } from './postgres-agent-reference-image-store.mjs';
 import { searchAgentRunEvidence } from './run-evidence.mjs';
 import { executeOutcomeTool } from './outcome-tools.mjs';
 import { PROJECT_TOOLS, executeProjectTool } from './project-tools.mjs';
@@ -61,8 +61,18 @@ export async function executeReviewedProposalActions({ conversationStore = null,
     agentId = executionContext.agentId;
     sessionId = executionContext.sessionId;
     conversationId = executionContext.conversationId;
+  } else if (actions.some(action => action.tool === 'mcp_call' || action.tool === 'mod_agent_tool' ||
+      (action.tool === 'shell_exec' && Object.keys(action.protectedBindings ?? {}).length))) {
+    // Establish the same trusted tuple before invoking a potential issuer or consumer.
+    for (const [key, value] of Object.entries({ agentId, sessionId, conversationId })) {
+      const inherited = executionContext?.[key];
+      if (value != null && inherited != null && value !== inherited) throw new Error('tool_caller_identity_mismatch');
+    }
+    agentId ??= executionContext?.agentId ?? null;
+    sessionId ??= executionContext?.sessionId ?? null;
+    conversationId ??= executionContext?.conversationId ?? null;
   } else agentId = agentId || executionContext?.agentId || null;
-  const resolvedConversationId = conversationId || executionContext?.conversationId || null;
+  const resolvedConversationId = conversationId ?? executionContext?.conversationId ?? null;
   // Agent home is the normal-chat default. Explicit internal/delegated
   // structural targets remain valid one-turn execution contexts; a model may
   // otherwise choose an absolute cwd for one shell_exec call.
@@ -229,7 +239,7 @@ export async function executeReviewedProposalActions({ conversationStore = null,
         let loadLegacyMetadata = null;
         const attachmentSessionId = sessionId || executionContext?.sessionId;
         const attachmentConversationStore = executionContext?.conversationStore || executionContext?.stores?.conversations || conversationStore;
-        if (!forgeReference && !attachmentId?.startsWith(OPERATOR_REFERENCE_IMAGE_ATTACHMENT_PREFIX) && !attachmentId?.startsWith(REFERENCE_IMAGE_ATTACHMENT_PREFIX)
+        if (!forgeReference && !attachmentId?.startsWith(OPERATOR_REFERENCE_IMAGE_ATTACHMENT_PREFIX) && !(attachmentId?.startsWith(REFERENCE_IMAGE_ATTACHMENT_PREFIX) || attachmentId?.startsWith(SHEET_PREFIX))
           && agentId && attachmentSessionId && attachmentConversationStore?.exportTranscript) {
           // Legacy byte artifacts predate MIME companions. Recover only saved
           // metadata in this admitted agent/session, never tool-supplied MIME.
@@ -242,7 +252,7 @@ export async function executeReviewedProposalActions({ conversationStore = null,
         const attachment = forgeReference ? forgeReference.attachment
           : attachmentId?.startsWith(OPERATOR_REFERENCE_IMAGE_ATTACHMENT_PREFIX)
           ? await executionContext?.stores?.referenceImages?.viewOperator(attachmentId)
-          : attachmentId?.startsWith(REFERENCE_IMAGE_ATTACHMENT_PREFIX)
+          : (attachmentId?.startsWith(REFERENCE_IMAGE_ATTACHMENT_PREFIX) || attachmentId?.startsWith(SHEET_PREFIX))
           ? await (executionContext?.stores?.referenceImages?.viewShared
             ? executionContext.stores.referenceImages.viewShared(attachmentId)
             : executionContext?.stores?.referenceImages?.view(agentId || executionContext?.agentId, attachmentId))
@@ -257,7 +267,7 @@ export async function executeReviewedProposalActions({ conversationStore = null,
       } catch (error) {
         result = { tool: 'attachment_view', ok: false, attachmentId, error: attachmentId?.startsWith(OPERATOR_REFERENCE_IMAGE_ATTACHMENT_PREFIX)
           ? error?.statusCode === 404 ? 'operator_reference_image_not_found' : 'operator_reference_image_unavailable'
-          : attachmentId?.startsWith(REFERENCE_IMAGE_ATTACHMENT_PREFIX)
+          : (attachmentId?.startsWith(REFERENCE_IMAGE_ATTACHMENT_PREFIX) || attachmentId?.startsWith(SHEET_PREFIX))
           ? error?.statusCode === 404 ? 'agent_reference_image_not_found' : 'agent_reference_image_unavailable'
           : String(error?.message || error) };
       }
@@ -481,14 +491,14 @@ export async function executeReviewedProposalActions({ conversationStore = null,
     }
     if (action.tool === 'tasks_create') {
       const started = await traceLogger?.toolStart?.({ tool: 'tasks_create', projectId: action.project || null });
-      const result = await executeTaskBoardCreateTool({ arguments: { projectId: action.project, title: action.title, ...(action.description === null ? {} : { description: action.description }), ...(action.status === null ? {} : { status: action.status }), ...(action.priority === null ? {} : { priority: action.priority }), ...(action.metadata === null ? {} : { metadata: action.metadata }), prerequisiteTaskId: action.prerequisiteTaskId, ...(action.assignedAgentId === null ? {} : { assignedAgentId: action.assignedAgentId }) }, agentId, sessionId, runId: traceLogger?.runId || null, store: executionContext?.stores?.tasks });
+      const result = await executeTaskBoardCreateTool({ focusScope: executionContext?.taskCheckout?.autoScope, arguments: { projectId: action.project, title: action.title, ...(action.description === null ? {} : { description: action.description }), ...(action.status === null ? {} : { status: action.status }), ...(action.priority === null ? {} : { priority: action.priority }), ...(action.metadata === null ? {} : { metadata: action.metadata }), prerequisiteTaskId: action.prerequisiteTaskId, ...(action.assignedAgentId === null ? {} : { assignedAgentId: action.assignedAgentId }) }, agentId, sessionId, runId: traceLogger?.runId || null, store: executionContext?.stores?.tasks });
       toolResults.push(result);
       await (traceLogger?.toolEnd || traceLogger?.tool)?.({ tool: 'tasks_create', ...(started?.payload?.activityId ? { activityId: started.payload.activityId } : {}), ok: result.ok, task: result.task || null, error: result.error || null });
       continue;
     }
     if (action.tool === 'tasks_update') {
       const started = await traceLogger?.toolStart?.({ tool: 'tasks_update', taskId: action.taskId });
-      const result = await executeTaskBoardUpdateTool({ arguments: { taskId: action.taskId, ...(action.title === null ? {} : { title: action.title }), ...(action.description === null ? {} : { description: action.description }), ...(action.status === null ? {} : { status: action.status }), ...(action.priority === null ? {} : { priority: action.priority }), ...(action.metadata === null ? {} : { metadata: action.metadata }), prerequisiteTaskId: action.prerequisiteTaskId, ...(action.assignedAgentId === null ? {} : { assignedAgentId: action.assignedAgentId }) }, agentId, sessionId, runId: traceLogger?.runId || null, store: executionContext?.stores?.tasks });
+      const result = await executeTaskBoardUpdateTool({ focusScope: executionContext?.taskCheckout?.autoScope, arguments: { checkout: action.checkout, taskId: action.taskId, ...(action.title === null ? {} : { title: action.title }), ...(action.description === null ? {} : { description: action.description }), ...(action.status === null ? {} : { status: action.status }), ...(action.priority === null ? {} : { priority: action.priority }), ...(action.metadata === null ? {} : { metadata: action.metadata }), prerequisiteTaskId: action.prerequisiteTaskId, ...(action.assignedAgentId === null ? {} : { assignedAgentId: action.assignedAgentId }) }, agentId, sessionId, runId: traceLogger?.runId || null, store: executionContext?.stores?.tasks });
       toolResults.push(result);
       await (traceLogger?.toolEnd || traceLogger?.tool)?.({ tool: 'tasks_update', ...(started?.payload?.activityId ? { activityId: started.payload.activityId } : {}), ok: result.ok, task: result.task || null, error: result.error || null });
       continue;
@@ -528,7 +538,7 @@ export async function executeReviewedProposalActions({ conversationStore = null,
 
     if (GROUP_CHAT_TOOLS.includes(action.tool)) {
       const started = await traceLogger?.toolStart?.({ tool: action.tool, toolCallId: action.toolCallId || null });
-      const result = await executeGroupChatTool({ action, agentId, sessionId: sessionId || executionContext?.sessionId,
+      const result = await executeGroupChatTool({ action, agentId, groupChannelContext: executionContext?.groupChannelContext, sessionId: sessionId || executionContext?.sessionId,
         stores: executionContext?.stores, rootDir, resolveAgentRuntime: executionContext?.resolveAgentRuntime || resolveAgentRuntime,
         runId: traceLogger?.runId || executionContext?.parentRunId, abortSignal });
       toolResults.push(result);

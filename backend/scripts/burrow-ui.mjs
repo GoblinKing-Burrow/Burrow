@@ -135,7 +135,7 @@ import { backgroundSchedulersEnabled } from '../src/background-scheduler-policy.
 import { configureMcpProviderStateStore, hydrateMcpProviderStates } from '../src/mcporter-adapter.mjs';
 import { createRuntimeMetricsCollector } from '../src/runtime-metrics.mjs';
 import { createRuntimeServerLogger, safeOperationalError } from '../src/runtime-server-log.mjs';
-import { operationalEvent } from '../src/operational-log.mjs';
+import { infrastructureErrorCode, operationalEvent } from '../src/operational-log.mjs';
 import { instrumentHttpResponse, correlateHttpRun, recordHttpFailure, observeHttpResult, observeHttpRunEvent, observeModelRecovery, createCatalogRefreshDiagnostics } from '../src/http-operational-log.mjs';
 import { BASIC_SESSION_COOKIE, basicCredentials, parseCookieHeader, setBasicSessionCookie, verifyBasicSessionCookie, verifyScryptPassword, createUiAuthService } from '../src/ui-auth-service.mjs';
 import { logAuthFailure, startAuthLoginTelemetry, observeAuthEnvironmentOverride } from '../src/ui-auth-diagnostics.mjs';
@@ -218,8 +218,8 @@ process.once('unhandledRejection', error => fatalRuntimeFailure('unhandled_rejec
 const healthBuildIdentity = await buildIdentity(sourceRoot);
 const healthReleaseProvenance = await releaseProvenance(sourceRoot);
 const projectRoot = path.resolve(process.env.BURROW_SOURCE_ROOT || sourceRoot);
-// Group room metadata belongs to the default runtime's data workspace, not the install root.
-const groupChannelRoot = resolveRuntimeStateConfig({ rootDir: projectRoot, args: { agent_id: 'hatchet' } }).agentDataRoot;
+// Shared room state never belongs to a participant's private workspace.
+const groupChannelRoot = resolveRuntimeStateConfig({ rootDir: projectRoot, args: { runtime_root: runtimeRoot, agent_id: '' } }).sharedRoot;
 const uiDistRoot = path.join(projectRoot, 'public', 'ui');
 const apiDocsRoot = path.join(sourceRoot, 'public', 'api-docs');
 const port = Number(process.env.BURROW_UI_PORT || process.argv.find((arg) => arg.startsWith('--port='))?.split('=')[1] || 42817);
@@ -411,7 +411,7 @@ function scheduler() {
       executeGroupTurn: input => groupChatService.runScheduledTurn(input),
       closeStore: async () => {},
       resolveAgentRuntime, rootDir: projectRoot, stores: postgresApplication.stores, telemetry: otelRuntime,
-      activeOwnerModIds: () => modLifecycle.getMods().filter((mod) => mod.status === 'loaded').map((mod) => mod.id),
+      activeOwnerModIds: () => modSchedulesReady ? activeModOwnerIds() : [],
     });
   }
   return scheduledJobScheduler;
@@ -444,7 +444,7 @@ function retentionPolicyScheduler() {
       const policy = await stores.albdruck.readRetention();
       await stores.workingMemory.pruneExpiredWorkingMemory();
       const globalRuntime = await runtimeConfig();
-      await runRetentionCleanup({ mcpAppStore: stores.mcpApps, dataRoot: globalRuntime.runtimeState.agentDataRoot, traceRoot: path.join(globalRuntime.runtimeState.cacheRoot, 'traces'), retention: { traceMaxAgeDays: policy.operationalDays }, confirm: true });
+      await runRetentionCleanup({ mcpAppStore: stores.mcpApps, dataRoot: globalRuntime.runtimeState.sharedRoot, traceRoot: path.join(globalRuntime.runtimeState.cacheRoot, 'traces'), retention: { traceMaxAgeDays: policy.operationalDays }, confirm: true });
       for (const agent of await stores.agents.list({ includeDisabled: true })) {
         const runtime = await resolveAgentContext(agent.id);
         if (!runtime) continue;
@@ -484,7 +484,8 @@ async function selectedAgentRuntime(agentId = null) {
 }
 
 async function dataRootForAgent(agentRuntime = null) {
-  return agentRuntime?.agentDataRoot || runtimeDataRoot();
+  if (!agentRuntime?.agentDataRoot) throw Object.assign(new Error('agent_id_required'), { statusCode: 400 });
+  return agentRuntime.agentDataRoot;
 }
 
 function agentRuntimeArgs(agentRuntime, dataRoot) {
@@ -529,6 +530,7 @@ const versionRefreshProducer = {
   close() { this.stop(); return versionRefreshLifecycle.close(); },
 };
 const startupLifecycle = createBackgroundLifecycle({ name: 'runtime_startup', logger: serverLogger });
+const modStartupLifecycle = createBackgroundLifecycle({ name: 'mod_runtime_startup', logger: serverLogger });
 
 let metadataStoreFactory = () => postgresApplication.stores.metadata;
 let uiAuthSecretStoreFactory = () => postgresApplication.stores.uiAuthSecrets;
@@ -606,19 +608,20 @@ async function saveCuratorSettings(body = {}) {
 
 const { readUiAuthRecord, uiAuthSettings, saveUiAuthSettings } = createUiAuthService({ metadataStore, uiAuthSecretStore, runtimeConfig });
 
-async function runtimeConfig(agentId = 'hatchet') {
+async function runtimeConfig(agentId = null) {
   // HTTP authorization, identity, status and context inspect model metadata,
   // not execution credentials. Actual turns resolve those in app-runtime.
-  const runtime = await loadRuntimeConfig({ rootDir: projectRoot, args: { agent_id: String(agentId || 'hatchet') }, stores: postgresApplication.stores, tolerateModelResolutionError: true, resolveModelCredentials: false });
+  const runtime = await loadRuntimeConfig({ rootDir: projectRoot, args: { runtime_root: runtimeRoot, agent_id: String(agentId || '') }, stores: postgresApplication.stores, tolerateModelResolutionError: true, resolveModelCredentials: false });
   observeAuthEnvironmentOverride(runtime);
   return runtime;
 }
 
 // Settings and retention maintenance need identity/context, not permission to execute a turn.
 async function resolveAgentContext(agentId = null) {
+  const id = typeof agentId === 'string' ? agentId.trim() : '';
+  if (!id) throw Object.assign(new Error('agent_id_required'), { statusCode: 400 });
   const runtime = await runtimeConfig();
-  const id = String(agentId || runtime.runtimeState.agentId || 'hatchet').trim();
-  const agent = await agentsStore().resolve(id) || (id === 'hatchet' ? await agentsStore().bootstrap() : null);
+  const agent = await agentsStore().resolve(id);
   if (!agent) {
     const error = new Error('agent_not_found');
     error.statusCode = 404;
@@ -653,7 +656,7 @@ async function createAgent(body = {}) {
     const runtime = await runtimeConfig();
     const context = await ensureAgentRoots({ runtimeState: runtime.runtimeState, agent });
     const dreamStore = dreamSettingsStore();
-    try { await dreamStore.save(agent.id, { enabled: true }); } finally { await dreamStore.close(); }
+    try { await dreamStore.get(agent.id); } finally { await dreamStore.close(); }
     // Every agent starts with a real default conversation scope. Without this
     // metadata record, the first /api/sessions request returns an empty list
     // until some later action happens to materialize the session.
@@ -770,16 +773,6 @@ function authSecretToken(auth = {}) {
 }
 
 async function runtimeDataRoot() { return groupChannelRoot; }
-
-async function runtimeAgentWorkspaceRoot() {
-  const runtime = await runtimeConfig();
-  return runtime.runtimeState.agentWorkspaceRoot || path.join(runtime.runtimeState.workspaceRoot, runtime.runtimeState.agentId || 'hatchet');
-}
-
-async function runtimeAgentDataRoot() {
-  const runtime = await runtimeConfig();
-  return runtime.runtimeState.agentDataRoot;
-}
 
 async function runtimeSessionRoot(sessionId, agentId = null) {
   // Paths remain artifact locations, not session persistence authorities.
@@ -1039,16 +1032,6 @@ function validateBoundaryBody(kind, input = {}) {
   return body;
 }
 
-async function listDirs(dir) {
-  try {
-    const entries = await fs.readdir(dir, { withFileTypes: true });
-    return entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name).sort().reverse();
-  } catch (error) {
-    if (error?.code === 'ENOENT') return [];
-    throw error;
-  }
-}
-
 function boundedInteger(value, { fallback = 100, min = 1, max = 500 } = {}) {
   const number = Number(value);
   if (!Number.isFinite(number)) return fallback;
@@ -1058,7 +1041,7 @@ function boundedInteger(value, { fallback = 100, min = 1, max = 500 } = {}) {
 async function listSessions({ rootDir, rootDirs = null, agentId = null, includeArchived = false, query = '', updatedSince = null, summaryFields = null, limit = null } = {}) {
   const resolvedLimit = limit == null ? null : Number(limit);
   if (resolvedLimit !== null && (!Number.isSafeInteger(resolvedLimit) || resolvedLimit < 1)) throw new RangeError('session_list_limit_invalid');
-  agentId ||= (await resolveAgentRuntime()).agentId;
+  if (!agentId) throw Object.assign(new Error('agent_id_required'), { statusCode: 400 });
   const since = updatedSince && !Number.isNaN(Date.parse(updatedSince)) ? String(updatedSince) : null;
   // Only canonical UTC millisecond cursors have the same ordering in the
   // original string comparison and the indexed timestamp column. Keep the
@@ -1086,18 +1069,17 @@ function runtimeTraceRoot(runtime, sessionId = 'default', agentId = runtime.runt
 }
 
 async function sessionDetail(id, { rootDir, agentId = null, limit, before } = {}) {
-  agentId ||= (await resolveAgentRuntime()).agentId;
+  if (!agentId) throw Object.assign(new Error('agent_id_required'), { statusCode: 400 });
   return activeSessionDetail({ store: postgresApplication.stores.conversations, agentId, sessionId: id,
     cursorSecret: settingsKeyFromEnvironment(), limit, before, summarizeSessionTurns });
 }
 
-async function listTraces(sessionId = 'default', agentId = null) {
+async function listTraces(sessionId = 'default', agentId = null, cursor = null, limit = 100) {
   const runtime = await runtimeConfig();
-  const ids = await listDirs(runtimeTraceRoot(runtime, sessionId, agentId || runtime.runtimeState.agentId));
-  return ids.slice(0, 100).map((id) => ({ id, url: `/api/traces/${encodeURIComponent(id)}?sessionId=${encodeURIComponent(sessionId)}` }));
+  return runtimeDiagnosticTraces({ traceRoot: runtimeTraceRoot(runtime, sessionId, agentId), agentId, sessionId, limit, cursor });
 }
 
-async function traceRootForRun({ rootDir, sessionId, runId, runtime, agentId } = {}) {
+async function traceRootForRun({ rootDir, sessionId, runId, runtime, agentId, legacyLookup = false } = {}) {
   const store = postgresApplication.stores.conversations;
   const readSources = sessions => store.readArchiveRunSources({ agentId, runs: sessions.map(id => ({ sessionId: id, runId })) });
   const findTraceDir = source => source?.entries.findLast(entry => entry.traceDir)?.traceDir;
@@ -1107,7 +1089,7 @@ async function traceRootForRun({ rootDir, sessionId, runId, runtime, agentId } =
     traceDir = findTraceDir(source);
     // Legacy URLs omit sessionId. Stay inside the selected agent and consult
     // only sessions with indexed entries for the requested run.
-    if (!traceDir) {
+    if (!traceDir && legacyLookup) {
       const sessions = await store.listArchiveRunSessions({ agentId, runId });
       const candidates = await readSources(sessions.filter(id => id !== sessionId));
       traceDir = candidates.map(findTraceDir).find(Boolean);
@@ -1168,7 +1150,7 @@ async function runtimeStatus(agentId = null) {
       runtime: 'burrow',
       version: releaseVersion,
       config: { ownership: 'retired', path: null, exists: false, warnings: [] },
-      state: { sourceRoot: runtime.runtimeState.sourceRoot, workspaceRoot: runtime.runtimeState.workspaceRoot, agentWorkspaceRoot: runtime.runtimeState.agentWorkspaceRoot, agentDataRoot: runtime.runtimeState.agentDataRoot, dataRoot: runtime.runtimeState.dataRoot },
+      state: { sourceRoot: runtime.runtimeState.sourceRoot, workspaceRoot: runtime.runtimeState.workspaceRoot, agentWorkspaceRoot: agentRuntime?.agentWorkspaceRoot ?? null, agentDataRoot: agentRuntime?.agentDataRoot ?? null, dataRoot: agentRuntime?.agentDataRoot ?? null },
       ui: { host, port, authEnabled: runtime.ui.authEnabled, authMode: runtime.ui.authMode, authSource: runtime.ui.authSource },
       memory: { configured: false, owner: 'local_session_and_mcp' },
       model: selectedRuntime.modelConfig ? { configured: Boolean(selectedRuntime.modelConfig.model), selectionRequired: !selectedRuntime.modelConfig.model, provider: selectedRuntime.modelConfig.provider, providerName: selectedRuntime.modelConfig.providerName || selectedRuntime.modelConfig.provider, api: selectedRuntime.modelConfig.api, baseUrl: selectedRuntime.modelConfig.baseUrl, model: selectedRuntime.modelConfig.model, selectedProfile: selectedRuntime.modelConfig.selectedProfile || null, profiles: selectedRuntime.modelConfig.availableProfiles || [], hasApiKey: selectedRuntime.modelConfig.hasApiKey ?? Boolean(selectedRuntime.modelConfig.apiKey), reasoningEffort: selectedRuntime.modelConfig.reasoningEffort ?? selectedRuntime.modelConfig.extra?.reasoning?.effort ?? 'off', thinkingMode: selectedRuntime.modelConfig.thinkingMode ?? null, temperature: selectedRuntime.modelConfig.temperature ?? 0.2, thinkingModes: selectedRuntime.modelConfig.availableModels?.find(m => m.id === selectedRuntime.modelConfig.model)?.thinkingModes, thinkingEfforts: selectedRuntime.modelConfig.availableModels?.find(m => m.id === selectedRuntime.modelConfig.model)?.thinkingEfforts, reasoningEfforts: selectedRuntime.modelConfig.reasoningEfforts || ['off', 'minimal', 'low', 'medium', 'high'], contextWindow: selectedRuntime.modelConfig.contextWindow || null, contextTokens: selectedRuntime.modelConfig.contextTokens || null, selectionSource: selectedRuntime.modelConfig.selectionSource || null, agentId: agentRuntime?.agentId || null } : { configured: false, selectionRequired: true, selectedProfile: null, profiles: [], reasoningEfforts: ['off', 'minimal', 'low', 'medium', 'high'], contextWindow: null, contextTokens: null },
@@ -1183,9 +1165,11 @@ async function runtimeStatus(agentId = null) {
 
 function selectedWorkspaceRoot(runtime, scope = 'workspaces', agentRuntime = null) {
   const workspaceContainer = path.resolve(runtime.runtimeState.workspaceRoot || runtime.runtimeState.sourceCopyRoot || runtime.runtimeState.sourceRoot || projectRoot);
-  const agentRoot = path.resolve(agentRuntime?.agentWorkspaceRoot || runtime.runtimeState.agentWorkspaceRoot || path.join(workspaceContainer, runtime.runtimeState.agentId || 'hatchet'));
   const normalizedScope = String(scope || 'workspaces').toLowerCase();
-  if (normalizedScope === 'agent') return { workspaceRoot: agentRoot, workspaceScope: 'agent' };
+  if (normalizedScope === 'agent') {
+    if (!agentRuntime?.agentWorkspaceRoot) throw Object.assign(new Error('agent_id_required'), { statusCode: 400 });
+    return { workspaceRoot: agentRuntime.agentWorkspaceRoot, workspaceScope: 'agent' };
+  }
   // The workspace container is ordinary local context. Selecting an agent
   // changes automatic prompt/session state, not what files may be inspected.
   return { workspaceRoot: workspaceContainer, workspaceScope: 'workspaces' };
@@ -1332,7 +1316,7 @@ async function retentionCleanup(body = {}) {
   const policy = body.policy ? normalizeRetentionPolicy(body.policy, savedPolicy) : savedPolicy;
   if (body.confirm === true && !policy.enabled && body.requireEnabled !== false) return { ok: false, status: 409, error: 'retention_policy_disabled', policy };
   try {
-    const result = await runRetentionCleanup({ mcpAppStore: postgresApplication.stores.mcpApps, taskStore: postgresApplication.stores.tasks, conversationStore: postgresApplication.stores.conversations, agentId: runtime.runtimeState.agentId, dataRoot: runtime.runtimeState.agentDataRoot, traceRoot: path.join(runtime.runtimeState.cacheRoot, 'traces'), retention: policy, confirm: body.confirm === true });
+    const result = await runRetentionCleanup({ mcpAppStore: postgresApplication.stores.mcpApps, dataRoot: runtime.runtimeState.sharedRoot, traceRoot: path.join(runtime.runtimeState.cacheRoot, 'traces'), retention: policy, confirm: body.confirm === true });
     const attachments = body.confirm === true && body.includeAttachments === true ? await cleanupAgentAttachments({ agentStore: postgresApplication.stores.agents, retentionDays: (await postgresApplication.stores.albdruck.readRetention()).attachmentDays, resolveAgentWorkspaceRoot: async (agentId) => (await resolveAgentContext(agentId))?.agentWorkspaceRoot || null }) : null;
     const state = body.confirm === true ? await writeRetentionPolicyState(retentionPolicySuccessState({ policy, result, previous: await readRetentionPolicyState({ store: postgresApplication.stores.retentionSettings }) }), { store: postgresApplication.stores.retentionSettings }) : await readRetentionPolicyState({ store: postgresApplication.stores.retentionSettings });
     return { ok: true, policy, state, ...result, attachments };
@@ -1538,7 +1522,7 @@ async function agentOverview(body = {}) {
 }
 
 async function agentStatusForSession(sessionId = 'default', agentRuntime = null, { minionScope = 'session', includeSubagents = true } = {}) {
-  agentRuntime ||= await resolveAgentRuntime();
+  if (!agentRuntime) throw Object.assign(new Error('agent_id_required'), { statusCode: 400 });
   const [records, metadata, settings, activitySnapshot] = await Promise.all([
     includeSubagents ? listSubagentSummaries(agentRuntime) : [],
     postgresApplication.stores.conversations.getMetadata({ agentId: agentRuntime.agentId, sessionId }),
@@ -1595,7 +1579,7 @@ async function agentStatusForSession(sessionId = 'default', agentRuntime = null,
     agents: [
       child ? { ...rowFor(child), ...ancestry } : {
         ...ancestry,
-        label: agentRuntime.agent?.name || agentRuntime.agentId || 'Hatchet',
+        label: agentRuntime.agent?.name || agentRuntime.agentId,
         status: liveStatusFor(active) || 'IDLE',
         since: active?.startedAt || null,
       },
@@ -1614,7 +1598,7 @@ async function continueWorkbenchItem(id, body = {}, agentRuntime = null) {
     rootDir: projectRoot,
     stores: postgresApplication.stores,
     resolveAgentRuntime,
-    ...(agentRuntime ? { agentRuntime } : (await runtimeAgentDataRoot() ? { agentDataRoot: await runtimeAgentDataRoot() } : { dataRoot })),
+    agentRuntime,
   });
   return chatTurnResponse(result);
 }
@@ -1644,7 +1628,7 @@ const taskBoardRoute = createTaskBoardRoutes({ readJsonBody, sendJson, validateB
 const workbenchRoute = createWorkbenchRoutes({ readJsonBody, sendJson, selectedAgentRuntime, dataRootForAgent, listWorkItemSummaries, createWorkbenchItem, readWorkItem, runWorkbenchItemStep, continueWorkbenchItem, archiveWorkbenchItem, workbenchPlan, workbenchRun });
 const forgeStoreFactory = () => postgresApplication.stores.forge;
 configureForgeStoreFactory(forgeStoreFactory);
-const forgeRoute = createForgeRoutes({ store: forgeStoreFactory, readJsonBody, sendJson, sendStaticFile });
+const forgeRoute = createForgeRoutes({ store: forgeStoreFactory, room: { rootDir: groupChannelRoot, conversationStore: postgresApplication.stores.conversations, resolveAgentRuntime }, readJsonBody, sendJson, sendStaticFile });
 const dreamRoute = createDreamRoutes({ readJsonBody, sendJson, agentDreamSettings, agentDreamDiary, agentDreamMemoryPreview, agentDreamCycle });
 const skillGitSync = new SkillGitSync({ pool: postgresApplication.pool, skills: postgresApplication.stores.skills, sources: postgresApplication.stores.skillSources, packageRoot: path.join(runtimeRoot,'skill-packages'), logger: serverLogger });
 const skillSourceRoute = createSkillSourceRoutes({ sources: postgresApplication.stores.skillSources, skills: postgresApplication.stores.skills, sync: skillGitSync, pool: postgresApplication.pool, readJsonBody, sendJson });
@@ -1683,17 +1667,28 @@ const operatorDecisionRoute = createOperatorDecisionRoutes({
   decisions: () => postgresApplication.stores.operatorDecisions,
   readJsonBody, sendJson, operatorIdentity: req => req.burrowOperatorId, decisionStreams,
 });
-const sessionRoute = createSessionRoutes({ resolveArchiveAgentRuntime: archiveAgentContext.resolveAgentRuntime, rootDir: projectRoot, readJsonBody, sendJson, resolveAgentRuntime, runtimeAgentWorkspaceRoot, runtimeDataRoot, runtimeSessionRoot, runtimeConfig, activeConversationLimits, inspectSessionContext, inspectSessionContextStatus, activeChatRuns, searchSessionEvidence, searchBurrowSessionEvidence, agentsStore, agentRuntimeContext, archiveSessions, archiveCalendar, archiveSessionDetail, archiveRuns, archiveRunDetail, archiveDreams, archiveDreamDetail, archiveDreamGroups, archiveDreamGroupDetail, archiveWorkflowEvents, archiveWorkflowEventDetail, archiveContinuityCards, archiveContinuityCardDetail, listSessions, sessionDetail, sessionWriteHandoff, sessionContinuityScope, setSessionContinuityScope, clearSessionContinuityScope, sessionReadHandoff, sessionWriteHandoffCandidate, archiveSummaryForReset, archiveSummaryForSession, supersedeSessionRuns, beginSessionAdmissionsReset, finishSessionAdmissionsReset, latestAuthorityExplanationForSession, listAuthorityExplanationsForSession, conversationStore: postgresApplication.stores.conversations });
+const sessionRoute = createSessionRoutes({ resolveArchiveAgentRuntime: archiveAgentContext.resolveAgentRuntime, rootDir: projectRoot, readJsonBody, sendJson, resolveAgentRuntime, runtimeDataRoot, runtimeSessionRoot, runtimeConfig, activeConversationLimits, inspectSessionContext, inspectSessionContextStatus, activeChatRuns, searchSessionEvidence, searchBurrowSessionEvidence, agentsStore, agentRuntimeContext, archiveSessions, archiveCalendar, archiveSessionDetail, archiveRuns, archiveRunDetail, archiveDreams, archiveDreamDetail, archiveDreamGroups, archiveDreamGroupDetail, archiveWorkflowEvents, archiveWorkflowEventDetail, archiveContinuityCards, archiveContinuityCardDetail, listSessions, sessionDetail, sessionWriteHandoff, sessionContinuityScope, setSessionContinuityScope, clearSessionContinuityScope, sessionReadHandoff, sessionWriteHandoffCandidate, archiveSummaryForReset, archiveSummaryForSession, supersedeSessionRuns, beginSessionAdmissionsReset, finishSessionAdmissionsReset, latestAuthorityExplanationForSession, listAuthorityExplanationsForSession, conversationStore: postgresApplication.stores.conversations });
 const brainRoute = createBrainRoutes({ store: postgresApplication.stores.brains, metadata: metadataStore(), embeddings: postgresApplication.stores.brainEmbeddings, readJsonBody, sendJson });
 const generalSettingsRoute = createGeneralSettingsRoutes({ readJsonBody, sendJson, chatIdentities, saveChatIdentity, curatorSettings, saveCuratorSettings, tiddleSettings: async (agentId) => tiddleStatus({ agentId, stores: postgresApplication.stores, }), tiddleCards: async (query) => listTiddleCards({ ...query, stores: postgresApplication.stores, }), tiddleHistory: async (query) => tiddleHistory({ ...query, stores: postgresApplication.stores, }), uiAuthSettings, saveUiAuthSettings, uiPreferences: () => uiPreferences({ metadata: metadataStore() }), saveUiPreferences: body => saveUiPreferences(body, { metadata: metadataStore() }), browserTabSettings: () => browserTabSettings({ metadata: metadataStore() }), saveBrowserTabSettings: body => saveBrowserTabSettings(body, { metadata: metadataStore() }), otelSettings: () => otelSettings({ store: postgresApplication.stores.opentelemetry, metadata: metadataStore(), runtimeStatus: otelRuntime.status }), saveOtelSettings: async body => { let result = await saveOtelSettings(body, { store: postgresApplication.stores.opentelemetry, metadata: metadataStore(), runtimeStatus: otelRuntime.status }); if (result.ok) { try { const config = await readOtelRuntimeConfig({ store: postgresApplication.stores.opentelemetry, metadata: metadataStore() }); await withProviderErrorScope(otelDiagnosticSecrets(config), async () => { await otelRuntime.apply(config); await applyOtelConfigurationToNodeGoblins(); }); } catch (error) { serverLogger.event('otel_configuration_apply_failed', { error }); return { ok: false, status: 500, error: 'opentelemetry_configuration_apply_failed', message: classifyModelFailure(error).message }; } result = await otelSettings({ store: postgresApplication.stores.opentelemetry, metadata: metadataStore(), runtimeStatus: otelRuntime.status }); } return result; }, executionBoundarySettings, saveExecutionBoundarySettings, retentionPolicySettings, saveRetentionPolicySettings, retentionCleanup });
 const observabilityRoute = createObservabilityRoutes({ providerPoolMetrics: () => postgresApplication.stores.models.providerPoolMetrics.summary(), readJsonBody, sendJson, validateBoundaryBody, runtimeStatus, runtimeMetrics, anthropicOauthUsage, anthropicResetInventory, activateAnthropicFullReset, openaiOauthUsage, openaiResetCredits, consumeOpenaiResetCredit, currentActiveChatRunSummaries, selectedAgentRuntime, resolveAgentRuntime, listWorkspaceFiles, readWorkspaceFile, writeWorkspaceFile, listTraces, runtimeConfig, traceRootForRun, readProviderRequestHistory, resolveAgentContext, conversationStore: postgresApplication.stores.conversations, summarizeTrace, authorityExplanationFromTraceSummary, projectRoot });
 const scheduledChannelRoute = createScheduledChannelRoutes({ groupChatService, readJsonBody, sendJson, validateBoundaryBody, withScheduledJobs, scheduler, listGroupChannels, createGroupChannel, readGroupChannelTurns, groupChannelRuns, startGroupChannelMessage, cancelGroupChannelRun, runtimeDataRoot, conversationStore: postgresApplication.stores.conversations });
 const authRoute = createAuthRoutes({ serverLogger, runtimeConfig, oidcLoginUrl, setOidcStateCookie, completeOidcCallback, sendOidcSessionCookie, clearOidcCookies, oidcCookieClearHeader, oidcSessionFromRequest, sendJson });
 const reportingRoute = createReportingRoutes({ reporting: createPostgresReporting(postgresApplication.pool), sendJson, authorizeRequest, bearerToken, serverLogger });
-const chatRoute = createChatRoutes({ handleChat, readJsonBody, sendJson, selectedAgentRuntime, cancelChatRun, steerChatRun, listChatSteering, extendChatRun, chatInputs });
+const chatRoute = createChatRoutes({ handleChat, readJsonBody, sendJson, selectedAgentRuntime: resolveAgentRuntime, cancelChatRun, steerChatRun, listChatSteering, extendChatRun, chatInputs });
 const modsRuntimeRoot = process.env.BURROW_RUNTIME_ROOT || process.env.BURROW_DATA_ROOT || '/mnt/local/burrow';
-const modAuthority = createModAuthority({ repositoryFactory: postgresApplication.modDistributionRepositoryFactory });
-await modAuthority.ready;
+const coreOnly = process.env.BURROW_CORE_ONLY === '1';
+let modStartupStatus = coreOnly ? { status: 'disabled', reason: 'core_only' } : { status: 'starting', phase: 'journal_recovery' };
+let modAuthority = null;
+let modDistribution = null;
+let modRoutesReady = false;
+let modSchedulesReady = !backgroundSchedulersEnabled();
+const activeModOwnerIds = () => modLifecycle.getMods().filter(mod => mod.status === 'loaded').map(mod => mod.id);
+async function modInventoryCounts() {
+  if (!modRoutesReady) return { installed: null, enabled: null, startup: modStartupStatus };
+  const inventory = await modDistribution.readInventory();
+  const installed = inventory.mods.filter(mod => mod.status === 'installed');
+  return { installed: installed.length, enabled: installed.filter(mod => mod.enabled === true).length, startup: modStartupStatus };
+}
 const runtimeDiagnostics = Object.freeze({
   async read(input = {}, { caller, global = false } = {}) {
     const operation = String(input.operation || '');
@@ -1715,9 +1710,7 @@ const runtimeDiagnostics = Object.freeze({
     }
     if (operation === 'metrics') return runtimeMetrics();
     if (operation === 'inventory') {
-      const modInventory = await modDistribution.readInventory();
-      const installed = modInventory.mods.filter((mod) => mod.status === 'installed');
-      return { ok: true, inventory: { mcp: { configured: (await mcpStore().list()).length }, mods: { installed: installed.length, enabled: installed.filter((mod) => mod.enabled === true).length } } };
+      return { ok: true, inventory: { mcp: { configured: (await mcpStore().list()).length }, mods: await modInventoryCounts() } };
     }
     if (operation === 'postgres-status') return postgresDiagnostic(postgresApplication.pool);
     if (operation === 'brains-status') return brainDiagnosticSummary(postgresApplication.pool, { agentId: targetAgentId(input.agentId) });
@@ -1725,7 +1718,7 @@ const runtimeDiagnostics = Object.freeze({
     if (operation === 'brain-embedding-jobs') return brainDiagnosticEmbeddingJobs(postgresApplication.pool, { agentId: targetAgentId(input.agentId), limit: input.limit, cursor: input.cursor });
     if (operation === 'forge-jobs') { requireGlobal(); return forgeDiagnosticJobs(postgresApplication.pool, { limit: input.limit, cursor: input.cursor }); }
     if (operation === 'forge-job') { requireGlobal(); return forgeDiagnosticJob(postgresApplication.pool, input.jobId); }
-    if (operation === 'mods') return { ok: true, mods: diagnosticMods(modLifecycle.getMods()) };
+    if (operation === 'mods') return { ok: true, startup: modStartupStatus, mods: diagnosticMods(modLifecycle.getMods()) };
     if (operation === 'mod-jobs') { requireGlobal(); return { ok: true, ...await modJobs(modLifecycle.getMods(), input.modId, { limit: input.limit, cursor: input.cursor }) }; }
     if (operation === 'mod-job') { requireGlobal(); return { ok: true, ...await modJobs(modLifecycle.getMods(), input.modId, { jobId: input.jobId }) }; }
     if (operation === 'mod-pending') { requireGlobal(); return { ok: true, ...pendingModOperations(modLifecycle.getMods(), input.modId) }; }
@@ -1751,7 +1744,9 @@ const runtimeDiagnostics = Object.freeze({
       const runtime = await agentRuntime(input.agentId); const runId = String(input.runId || '');
       if (!validTraceRunId(runId)) throw Object.assign(new Error('trace_run_id_invalid'), { statusCode: 400 });
       const config = await runtimeConfig(runtime.agentId);
-      const trace = await summarizeTrace({ conversationStore: postgresApplication.stores.conversations, agentId: runtime.agentId, rootDir: await traceRootForRun({ rootDir: runtime.agentWorkspaceRoot, sessionId: sessionId(), runId, runtime: config, agentId: runtime.agentId }), runId, includeToolOutput: operation === 'trace' && input.includeToolOutput === true });
+      const trace = await summarizeTrace({ conversationStore: postgresApplication.stores.conversations, agentDataRoot: runtime.agentDataRoot, agentId: runtime.agentId, rootDir: await traceRootForRun({ rootDir: runtime.agentWorkspaceRoot, sessionId: sessionId(), runId, runtime: config, agentId: runtime.agentId, legacyLookup: input.sessionId == null }), runId, requestedSessionId: input.sessionId == null ? undefined : sessionId(),
+        workItemsCursor: operation === 'trace' ? input.workItemsCursor : undefined,
+        includeToolOutput: operation === 'trace' && input.includeToolOutput === true });
       return operation === 'trace' ? { ok: true, trace } : { ok: true, runId, authority: authorityExplanationFromTraceSummary(trace) };
     }
     if (operation === 'run-proofs') { const runtime = await agentRuntime(input.agentId); const query = new URLSearchParams({ agentId: runtime.agentId, limit: String(input.limit || 100) }); if (input.sessionId) query.set('sessionId', input.sessionId); if (input.cursor) query.set('cursor', input.cursor); return archiveReadProcess.request('/api/archive/runs?' + query); }
@@ -1787,7 +1782,7 @@ const coreApi = createCoreApiDispatcher({
     sessionId: actor?.caller.sessionId, runId: actor?.caller.runId,
   }, { component: 'api' }),
 });
-const modLoadOptions = { groupChannelRoot, coreApi, modContinuity, logger: serverLogger, modAuthority, modManagement: modManagementCapability, onExecutionProviderActivated: async modId => { if (modId === 'node-goblin') await applyOtelConfigurationToNodeGoblins(); }, stores: postgresApplication.stores, modStoreFactory: postgresApplication.modStoreFactory, enabledModIds: postgresApplication.enabledModIds, modCatalogWriter: postgresApplication.modCatalogWriter, runtimeRoot: modsRuntimeRoot, executionProviders, resolveAgentRuntime, scheduledJobScheduler: scheduler(), externalTurnDispatcher, generationDispatcher, conversationService, minionDispatcher, runtimeDiagnostics, activeAgentRuns: activeChatRuns, groupChannelRuns, pendingHttpRuns: () => completionDispatch?.pendingHttpRuns() || [], resolveAgentWorkspaceRoot: async (id) => {
+const modLoadOptions = { groupChannelRoot, coreApi, modContinuity, logger: serverLogger, get modAuthority() { return modAuthority; }, modManagement: modManagementCapability, onExecutionProviderActivated: async modId => { if (modId === 'node-goblin') await applyOtelConfigurationToNodeGoblins(); }, stores: postgresApplication.stores, modStoreFactory: postgresApplication.modStoreFactory, enabledModIds: postgresApplication.enabledModIds, modCatalogWriter: postgresApplication.modCatalogWriter, runtimeRoot: modsRuntimeRoot, executionProviders, resolveAgentRuntime, scheduledJobScheduler: scheduler(), externalTurnDispatcher, generationDispatcher, conversationService, minionDispatcher, runtimeDiagnostics, activeAgentRuns: activeChatRuns, groupChannelRuns, pendingHttpRuns: () => completionDispatch?.pendingHttpRuns() || [], resolveAgentWorkspaceRoot: async (id) => {
   const agent = await agentsStore().get(id);
   if (!agent) throw new Error('agent_not_found');
   return agentRuntimeContext({ runtimeState: (await runtimeConfig()).runtimeState, agent }).agentWorkspaceRoot;
@@ -1799,35 +1794,91 @@ modLifecycle = createModLifecycleService({
 });
 const managedSkillSynchronizer = modLifecycle.managedSkillSynchronizer;
 const modRoute = createModRoute({ board: postgresApplication.stores.tasks, getMods: modLifecycle.getMods, readJsonBody, sendJson, conversationService });
-const modDistribution = createModDistribution({
-  logger: serverLogger,
-  runtimeRoot: modsRuntimeRoot,
-  repositoryFactory: postgresApplication.modDistributionRepositoryFactory,
-  onLifecycleChange: modLifecycle.transition,
-  isLifecycleReady: modLifecycle.isReady,
-  resolveSecretReference: reference => resolveSecretReference(modLifecycle.getMods(), reference),
-});
-// Complete durable uninstall reconciliation before accepting requests. The
-// callback above is self-contained and does not call back into the distribution,
-// so this readiness barrier cannot form a lifecycle/distribution cycle.
-await modDistribution.ready;
-await migrateLegacyExecutionProviderApproval({
-  repositoryFactory: postgresApplication.modDistributionRepositoryFactory,
-  mods: await discoverMods({ runtimeRoot: modsRuntimeRoot, logger: serverLogger }),
-  agents: await agentsStore().list({ includeDisabled: true }),
-});
-await modLifecycle.initialize();
 const decisionDispatch = createOperatorDecisionDispatch({ decisions: postgresApplication.stores.operatorDecisions, getMods: () => modLifecycle.getMods() });
 completionDispatch = createAgentRunCompletionDispatch({ feed: postgresApplication.stores.agentRuns,
   activeRuns: activeChatRuns, getHosts: () => modLifecycle.getMods().filter(mod => mod.status === 'loaded').map(mod => mod.host) });
-await managedSkillSynchronizer.tick();
-await applyOtelConfigurationToNodeGoblins();
-modLifecycle.markReady();
-coreModManagement = createModManagement({ logger: serverLogger, modAuthority, distribution: modDistribution, repositoryFactory: postgresApplication.modDistributionRepositoryFactory });
-await coreModManagement.ready;
-const modAuthorityRoute = createModAuthorityRoute({ authority: modAuthority, getMods: () => modLifecycle.getMods(), readJsonBody, sendJson });
+
+async function startOptionalMods(startedAt) {
+  if (coreOnly || modStartupLifecycle.stopped) return;
+  const signal = modStartupLifecycle.signal;
+  const repositoryFactory = postgresApplication.modDistributionRepositoryFactory;
+  let phase = 'journal_recovery';
+  const setPhase = next => { phase = next; modStartupStatus = { status: 'starting', phase }; };
+  try {
+    modDistribution = createModDistribution({
+      logger: serverLogger, runtimeRoot: modsRuntimeRoot, repositoryFactory, autoStartPolling: false,
+      onLifecycleChange: modLifecycle.transition, isLifecycleReady: modLifecycle.isReady,
+      resolveSecretReference: reference => resolveSecretReference(modLifecycle.getMods(), reference),
+    });
+    // Journal callbacks are non-operative until markReady. If any journal is
+    // unresolved, all activation stays fenced: a malformed record may not
+    // identify which package is uncertain. Leave the journal for recovery.
+    await modDistribution.ready;
+    if (signal.aborted) return;
+    setPhase('discovery');
+    const discoveredMods = await discoverMods({ runtimeRoot: modsRuntimeRoot, logger: serverLogger });
+    if (signal.aborted) return;
+    setPhase('authority');
+    modAuthority = createModAuthority({ repositoryFactory });
+    await modAuthority.ready;
+    if (signal.aborted) return;
+    const agents = await agentsStore().list({ includeDisabled: true });
+    if (signal.aborted) return;
+    await migrateLegacyExecutionProviderApproval({ repositoryFactory, mods: discoveredMods, agents });
+    if (signal.aborted) return;
+    setPhase('activation');
+    await modLifecycle.initialize({ discoveredMods, signal });
+    if (signal.aborted) return;
+    modLifecycle.markReady();
+    modRoutesReady = true;
+    modStartupStatus = { status: 'ready', management: 'starting' };
+    const mods = modLifecycle.getMods();
+    operationalEvent(serverLogger, 'mod_runtime_ready', {
+      total: mods.length, loaded: activeModOwnerIds().length,
+      disabled: mods.filter(mod => mod.status === 'disabled').length, failed: mods.filter(mod => mod.status === 'failed').length,
+    }, { level: 'info', component: 'mods' });
+  } catch (error) {
+    if (signal.aborted) return;
+    const errorCode = infrastructureErrorCode(error, `mod_startup_${phase}_failed`);
+    modStartupStatus = { status: 'degraded', phase, errorCode };
+    operationalEvent(serverLogger, 'mod_runtime_degraded', { phase, errorCode }, { component: 'mods' });
+    return;
+  }
+
+  // Core continuation recovery may already be running. Do not consume a
+  // mod-dependent continuation while its provider is still unavailable.
+  if (recoveryContinuationScheduler) {
+    void modStartupLifecycle.track(async () => {
+      await recoveryContinuationScheduler.wake();
+      if (!signal.aborted) await recoveryContinuationScheduler.wake();
+    }, 'mod_recovery').catch(() => {});
+  }
+  modDistribution.startPolling();
+  // Reconcile again once the mod inventory is known, even if a Core-only
+  // refresh is already in flight. Neither refresh gates startup.
+  void managedSkillSynchronizer.tick({ waitForFresh: true }).catch(() => {});
+  void modStartupLifecycle.track(() => applyOtelConfigurationToNodeGoblins(), 'provider_telemetry').catch(() => {});
+  if (backgroundSchedulersEnabled()) {
+    void modStartupLifecycle.track(async () => {
+      if (signal.aborted) return;
+      // Reconcile only occurrences missed before Core started listening. An
+      // occurrence that became due while its owner was starting is still due.
+      await postgresApplication.stores.scheduledJobs.markMissedSchedules({ at: startedAt, includeCore: false, activeOwnerModIds: activeModOwnerIds() });
+      if (!signal.aborted) modSchedulesReady = true;
+    }, 'mod_schedules').catch(() => {});
+  }
+  coreModManagement = createModManagement({ logger: serverLogger, modAuthority, distribution: modDistribution, repositoryFactory });
+  try {
+    await coreModManagement.ready;
+    modStartupStatus = { status: 'ready', management: 'ready' };
+  } catch {
+    // The manager logs its own startup error. Already reconciled packages and
+    // operator HTTP management do not depend on the optional tool worker.
+    modStartupStatus = { status: 'ready', management: 'degraded' };
+  }
+}
+const modAuthorityRoute = createModAuthorityRoute({ getAuthority: () => modRoutesReady ? modAuthority : null, startupStatus: () => modStartupStatus, getMods: modLifecycle.getMods, readJsonBody, sendJson });
 const modManagementDistribution = {
-  ...modDistribution,
   referencePage: createReferencePager(() => modLifecycle.getMods()),
   listSecretReferences: scheme => listSecretReferences(modLifecycle.getMods(), { scheme }),
   async list() {
@@ -1840,14 +1891,17 @@ const modManagementDistribution = {
       mods: await Promise.all(result.mods.map(async mod => {
         const declarations = loadedById.get(mod.id)?.managedSkills || [];
         if (!declarations.length) return mod;
-        const installed = await inspectManagedSkills({ root: managedRoot, declarations });
+        const installed = await inspectManagedSkills({
+          root: managedRoot,
+          declarations: declarations.map(skill => ({ ...skill, owner: mod.id, ownerType: 'mod' })),
+        });
         const managedSkillVersion = installed.length === 1 ? installed[0].version : null;
         return managedSkillVersion ? { ...mod, managedSkillVersion } : mod;
       })),
     };
   },
 };
-const modManagementRoute = createModManagementRoute({ distribution: modManagementDistribution, readJsonBody, sendJson });
+const modManagementRoute = createModManagementRoute({ getDistribution: () => modRoutesReady ? { ...modDistribution, ...modManagementDistribution } : null, startupStatus: () => modStartupStatus, readJsonBody, sendJson });
 
 const server = createServer((req, res) => {
   instrumentHttpResponse({ req, res, logger: serverLogger });
@@ -1926,7 +1980,7 @@ async function handleRequest(req, res) {
       try { return sendJson(res, 200, await forgeDiagnosticJob(postgresApplication.pool, url.pathname.slice('/api/diagnostics/forge/jobs/'.length))); }
       catch (error) { return sendJson(res, error.statusCode || 500, { ok: false, error: error.statusCode ? classifyModelFailure(error).message : 'forge_diagnostics_unavailable', message: classifyModelFailure(error).message }); }
     }
-    if (req.method === 'GET' && url.pathname === '/api/diagnostics/mods') return sendJson(res, 200, { ok: true, mods: diagnosticMods(modLifecycle.getMods()) });
+    if (req.method === 'GET' && url.pathname === '/api/diagnostics/mods') return sendJson(res, 200, { ok: true, startup: modStartupStatus, mods: diagnosticMods(modLifecycle.getMods()) });
     if (req.method === 'GET' && /^\/api\/diagnostics\/mods\/[a-z0-9-]+\/pending$/.test(url.pathname)) {
       try { return sendJson(res, 200, { ok: true, ...pendingModOperations(modLifecycle.getMods(), url.pathname.split('/')[4]) }); }
       catch (error) { return sendJson(res, error.statusCode || 500, { ok: false, error: error.statusCode ? classifyModelFailure(error).message : 'mod_diagnostics_unavailable', message: classifyModelFailure(error).message }); }
@@ -1941,14 +1995,9 @@ async function handleRequest(req, res) {
     }
     if (req.method === 'GET' && url.pathname === '/api/diagnostics/inventory') {
       const mcpConfigured = (await mcpStore().list()).length;
-      const modInventory = await modDistribution.readInventory();
-      const installedMods = modInventory.mods.filter((mod) => mod.status === 'installed');
       return sendJson(res, 200, {
         ok: true,
-        inventory: {
-          mcp: { configured: mcpConfigured },
-          mods: { installed: installedMods.length, enabled: installedMods.filter((mod) => mod.enabled === true).length },
-        },
+        inventory: { mcp: { configured: mcpConfigured }, mods: await modInventoryCounts() },
       });
     }
     if (req.method === 'GET' && url.pathname === '/api/settings/api-tokens') {
@@ -2079,8 +2128,14 @@ const forgeProducer = postgresApplication.stores.forge;
 const modDistributionProducer = closeOnlyProducer({ async close() {
   // Drain durable work while hosts and PostgreSQL remain alive. Host teardown
   // must not cancel a submitted operation, including manager self-updates.
-  try { await coreModManagement.close(); }
-  finally { await modDistribution.close(); }
+  try {
+    if (coreModManagement) {
+      const ready = coreModManagement.ready.then(() => true, () => false);
+      // Fence admissions immediately, but do not report the same already
+      // logged initialization error again as a shutdown failure.
+      await coreModManagement.close().catch(async error => { if (await ready) throw error; });
+    }
+  } finally { await modDistribution?.close(); }
 } });
 const closeRuntimeResources = createCoordinatedShutdown({
   drainMs: SHUTDOWN_DRAIN_MS,
@@ -2091,7 +2146,7 @@ const closeRuntimeResources = createCoordinatedShutdown({
     httpClosePromise = Promise.all([new Promise(resolve => server.close(() => resolve())), mcpAppListener?.close()]);
     server.closeIdleConnections?.();
   },
-  producers: () => [groupChatService, openaiResetScheduler, archiveReadProducer, skillSyncProducer, forgeProducer, managedSkillSynchronizer, modDistributionProducer, completionEventRunner, followThroughRunner, workflowFollowThroughRunner, chatInputRunner, externalTurnDispatcher, generationDispatcher, conversationService, minionDispatcher, requestLifecycle, startupLifecycle, scheduledJobScheduler, dreamCycleScheduler, tiddleScheduler, modContinuity, retentionScheduler, installStagingCleanupScheduler, recoveryContinuationScheduler, versionRefreshProducer],
+  producers: () => [groupChatService, openaiResetScheduler, archiveReadProducer, skillSyncProducer, forgeProducer, managedSkillSynchronizer, modDistributionProducer, completionEventRunner, followThroughRunner, workflowFollowThroughRunner, chatInputRunner, externalTurnDispatcher, generationDispatcher, conversationService, minionDispatcher, requestLifecycle, startupLifecycle, modStartupLifecycle, scheduledJobScheduler, dreamCycleScheduler, tiddleScheduler, modContinuity, retentionScheduler, installStagingCleanupScheduler, recoveryContinuationScheduler, versionRefreshProducer],
   beforeDrain: async () => {
     try {
       await recordActiveRunInterruptions({ stores: postgresApplication.stores, activeRuns: activeChatRuns, resolveAgentRuntime, reason: shutdownReason });
@@ -2145,11 +2200,14 @@ server.on('connection', (socket) => { socket.once('error', (error) => { void ser
 const bundledSkillRuntime = await runtimeConfig();
 await ensureDefaultGlobalWorkspace({ installDir: projectRoot, workspaceRoot: bundledSkillRuntime.runtimeState.workspaceRoot, skillStore: postgresApplication.stores.skills });
 
-// Recover only durable, not-yet-started room wakes after Mod/agent startup.
+// Core owns durable, not-yet-started room wakes independently of optional Mods.
 // Running wakes are recorded interrupted, never blindly replayed.
 await groupChatService.start();
 
 server.listen(port, host, () => {
+  const startedAt = new Date().toISOString();
+  void (backgroundSchedulersEnabled() ? managedSkillSynchronizer.start() : managedSkillSynchronizer.tick()).catch(() => {});
+  void modStartupLifecycle.track(() => startOptionalMods(startedAt), 'initialize').catch(() => {});
   mcpAppListener = createMcpAppListener({ service: mcpAppService, metadata: postgresApplication.stores.metadata, host,
     corePort: server.address().port, authorityConfig });
   void mcpAppListener.start();
@@ -2161,8 +2219,7 @@ server.listen(port, host, () => {
     version: releaseVersion, authMode: bundledSkillRuntime.ui.authMode, authSource: bundledSkillRuntime.ui.authSource,
     environmentOverride: Object.keys(process.env).some(key => key.startsWith('BURROW_UI_AUTH_') && Boolean(process.env[key])),
     database: 'ready', schedulers: backgroundSchedulersEnabled() ? 'enabled' : 'disabled',
-    mods: { total: modLifecycle.getMods().length, loaded: modLifecycle.getMods().filter(mod => mod.status === 'loaded').length,
-      disabled: modLifecycle.getMods().filter(mod => mod.status === 'disabled').length, failed: modLifecycle.getMods().filter(mod => mod.status === 'failed').length },
+    mods: modStartupStatus,
   });
   await serverLogger.event('listener_started', { host, port, pid: process.pid, version: releaseVersion });
   forgeProducer.startArtifactCleanup({ onError: () => {
@@ -2173,9 +2230,8 @@ server.listen(port, host, () => {
   await postgresApplication.stores.dreamCycles.reconcileInterrupted();
   if (shuttingDown) return;
   if (backgroundSchedulersEnabled()) {
-    void managedSkillSynchronizer.start().catch(() => {}); // Synchronizer owns failure/recovery diagnostics.
     void skillGitSync.start().catch(error => serverLogger.event('skill_sync_startup_failed',{ error }, { level: 'warn', component: 'skills' }));
-    await postgresApplication.stores.scheduledJobs.markMissedSchedules({ activeOwnerModIds: modLifecycle.getMods().filter((mod) => mod.status === 'loaded').map((mod) => mod.id) });
+    await postgresApplication.stores.scheduledJobs.markMissedSchedules({ at: startedAt });
     if (shuttingDown) return;
     await completionEventRunner.start();
     await chatInputRunner.start();
@@ -2202,7 +2258,14 @@ server.listen(port, host, () => {
   if (shuttingDown) return;
   recoveryContinuationScheduler = createRecoveryContinuationScheduler({ resolveOptions: async () => ({
     stores:postgresApplication.stores,
-    agentRuntimes: (await Promise.allSettled((await agentsStore().list({ includeDisabled: false })).map((agent) => resolveAgentRuntime(agent.id)))).filter(result => result.status === 'fulfilled').map(result => result.value),
+    agentRuntimes: (await Promise.allSettled((await agentsStore().list({ includeDisabled: false })).map((agent) => resolveAgentRuntime(agent.id))))
+      .flatMap(result => {
+        if (result.status !== 'fulfilled') return [];
+        const runtime = result.value;
+        if (runtime.executionEnvironment.kind === 'remote' && !runtime.processExecutionController) return [];
+        if (runtime.agent?.modAgent && !modRoutesReady) return [];
+        return [runtime];
+      }),
     createRunId: createChatTurnRunId,
     cancellationGraceMs: Math.min(RUN_CANCELLATION_GRACE_MS, Math.max(0, SHUTDOWN_DRAIN_MS - 1_000)),
     runContinuation: async ({ runtime, sessionId, runId, manifest, continuation, signal }) => {

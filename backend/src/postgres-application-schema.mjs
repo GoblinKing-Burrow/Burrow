@@ -1,3 +1,4 @@
+import { POSTGRES_TASK_FOCUS_SQL } from './postgres-task-focus.mjs';
 import { POSTGRES_CONVERSATION_STATISTICS_SQL } from './postgres-conversation-statistics.mjs';
 import { POSTGRES_MOD_CONVERSATION_SCHEMA_SQL, POSTGRES_MOD_CONVERSATION_COMMAND_SCHEMA_SQL } from './postgres-mod-conversation-store.mjs';
 import { POSTGRES_GROUP_CHANNEL_SCHEMA_SQL } from './postgres-group-channel-store.mjs';
@@ -12,7 +13,7 @@ import { POSTGRES_SESSION_RECALL_RELEVANCE_SQL } from './postgres-session-recall
 import { POSTGRES_CONVERSATION_EMBEDDINGS_SQL } from './postgres-conversation-embeddings.mjs';
 import { POSTGRES_RESET_PROJECTIONS_SQL } from './postgres-reset-projections.mjs';
 import { POSTGRES_CHAT_RESULT_PROJECTION_SQL } from './postgres-chat-result-projection.mjs';
-import { POSTGRES_AGENT_REFERENCE_IMAGE_SQL, POSTGRES_MOD_REFERENCE_IMAGE_SQL, POSTGRES_OPERATOR_REFERENCE_IMAGE_SQL } from './postgres-agent-reference-image-store.mjs';
+import { POSTGRES_SHEET_DETAILS_SQL, POSTGRES_AGENT_REFERENCE_SHEET_SQL, POSTGRES_AGENT_REFERENCE_IMAGE_SQL, POSTGRES_MOD_REFERENCE_IMAGE_SQL, POSTGRES_OPERATOR_REFERENCE_IMAGE_SQL } from './postgres-agent-reference-image-store.mjs';
 import { POSTGRES_ANTHROPIC_THINKING_SQL } from './postgres-anthropic-thinking.mjs';
 import { POSTGRES_ARCHIVE_DISCOVERY_INDEX_SQL } from './postgres-archive-discovery-indexes.mjs';
 import { POSTGRES_ARCHIVE_CHAT_PROJECTION_SQL } from './postgres-archive-chat-projection.mjs';
@@ -22,7 +23,7 @@ import { POSTGRES_EVENT_OPERATOR_PROJECTION_SQL } from './postgres-event-operato
 import { POSTGRES_COMPLETION_EVENT_SETTINGS_SQL } from './postgres-completion-event-settings-store.mjs';
 import { POSTGRES_COMPLETION_EVENT_SCHEMA_SQL } from './postgres-completion-event-store.mjs';
 import { POSTGRES_PROVIDER_POOL_METRICS_SQL } from './postgres-provider-pool-metrics.mjs';
-import { POSTGRES_FORGE_ARCHIVE_SQL } from './postgres-forge-archive.mjs';
+import { POSTGRES_FORGE_ARCHIVE_SQL, POSTGRES_FORGE_INPUTS_SQL } from './postgres-forge-archive.mjs';
 import { POSTGRES_COMPACTION_PROJECTIONS_SQL } from './postgres-compaction-projections.mjs';
 import { POSTGRES_MOD_GENERATION_SCHEMA_SQL } from './postgres-mod-generation-store.mjs';
 import { POSTGRES_MOD_MINION_SCHEMA_SQL } from './postgres-mod-minion-store.mjs';
@@ -32,7 +33,7 @@ import { POSTGRES_SKILL_SOURCES_SQL } from './postgres-skill-sources.mjs';
 import { POSTGRES_LIVE_RUN_STEERING_SQL } from './postgres-live-run-steering.mjs';
 import { POSTGRES_OPERATOR_INSTANT_SQL } from './postgres-operator-instant.mjs';
 import { POSTGRES_BRAIN_EMBEDDINGS_SQL } from './postgres-brain-embeddings.mjs';
-import { POSTGRES_BRAIN_SCHEMA_SQL, POSTGRES_BRAIN_LEGACY_IMPORT_SQL } from './postgres-brain-store.mjs';
+import { POSTGRES_BRAIN_SCHEMA_SQL, POSTGRES_BRAIN_V46_IMPORT_SQL } from './postgres-brain-store.mjs';
 import { POSTGRES_DREAM_WINDOW_SQL } from './postgres-dream-window.mjs';
 import { POSTGRES_LOGICAL_MEMBER_SQL, POSTGRES_ARCHIVE_RELATIONAL_ID_SQL, POSTGRES_CATALOG_SCALAR_ID_SQL, POSTGRES_LOGICAL_LOOKUP_INDEX_SQL } from './postgres-lexical-identity.mjs';
 import { POSTGRES_HISTORY_KEYSET_SQL } from './postgres-history-keyset.mjs';
@@ -144,7 +145,7 @@ ALTER TABLE scheduled_jobs ADD COLUMN IF NOT EXISTS effective_timezone TEXT;` },
   { version: 43, name: 'durable-agent-message-deliveries', sql: POSTGRES_AGENT_DELIVERY_SCHEMA_SQL },
   { version: 44, name: 'dream-quiet-day-setting', sql: 'ALTER TABLE dream_settings ADD COLUMN IF NOT EXISTS quiet_day_dreams BOOLEAN NOT NULL DEFAULT TRUE;' },
   { version: 45, name: 'agent-owned-deliberate-brains', sql: POSTGRES_BRAIN_SCHEMA_SQL },
-  // Non-destructive snapshot; legacy globals belong to hatchet, never fan out.
+  // Preserve the exact published checksum; the v46 adapter guards legacy ownership.
   { version: 46, name: 'legacy-albdruck-brain-snapshot', sql: `
 ALTER TABLE brain_memories ADD COLUMN origin TEXT NOT NULL DEFAULT 'explicit_saved_memory';
 ALTER TABLE brain_memories ADD COLUMN legacy_status TEXT;
@@ -152,7 +153,7 @@ ALTER TABLE brain_memories ADD COLUMN legacy_snapshot JSONB;
 CREATE TABLE brain_legacy_albdruck (
  legacy_id TEXT PRIMARY KEY, scope TEXT NOT NULL, snapshot JSONB NOT NULL
 );
-` + POSTGRES_BRAIN_LEGACY_IMPORT_SQL },
+` + POSTGRES_BRAIN_V46_IMPORT_SQL },
   { version: 47, name: 'optional-brain-embeddings', sql: POSTGRES_BRAIN_EMBEDDINGS_SQL },
   { version: 48, name: 'indexed-operator-message-instants', sql: POSTGRES_OPERATOR_INSTANT_SQL },
   { version: 49, name: 'live-run-steering', sql: POSTGRES_LIVE_RUN_STEERING_SQL },
@@ -566,4 +567,62 @@ CREATE INDEX workflow_follow_through_github_poll_idx ON workflow_follow_through_
  WHERE status='waiting' AND mod_return_id IS NULL AND decision_id IS NULL;
 ` },
   { version: 139, name: 'task-board-project-skills', sql: POSTGRES_TASK_BOARD_PROJECT_SKILLS_SQL + PROJECT_DIRECTIVES_SQL },
+  { version: 140, name: 'project-directive-scopes', sql: `
+-- Keep the scope key stable for existing rows and skill FKs. Only the
+-- aggregate scope lacks a single native project. Never synthesize a board row.
+ALTER TABLE project_directives ADD COLUMN native_project_id TEXT REFERENCES task_board_projects(id) ON DELETE CASCADE;
+UPDATE project_directives SET native_project_id=project_id;
+ALTER TABLE project_directives DROP CONSTRAINT project_directives_project_id_fkey,
+ ADD CONSTRAINT directive_scope_identity CHECK (native_project_id IS NOT DISTINCT FROM NULLIF(project_id,'@all'));
+CREATE TABLE project_directive_members (
+ owner_id TEXT NOT NULL, scope_id TEXT NOT NULL CHECK(scope_id='@all'),
+ project_id TEXT NOT NULL REFERENCES task_board_projects(id) ON DELETE CASCADE,
+ PRIMARY KEY(owner_id,scope_id,project_id),
+ FOREIGN KEY(owner_id,scope_id) REFERENCES project_directives ON DELETE CASCADE
+);
+` },
+  { version: 141, name: 'mod-settings-revisions', sql: `
+ALTER TABLE mod_settings ADD COLUMN revision UUID NOT NULL DEFAULT gen_random_uuid();
+-- Rotate on all updates, including unconditional writes by older hosts.
+CREATE FUNCTION rotate_mod_setting_revision() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ NEW.revision := gen_random_uuid();
+ RETURN NEW;
+END;
+$$;
+CREATE TRIGGER rotate_mod_setting_revision BEFORE UPDATE ON mod_settings
+ FOR EACH ROW EXECUTE FUNCTION rotate_mod_setting_revision();
+` },
+  { version: 142, name: 'task-board-focus', sql: POSTGRES_TASK_FOCUS_SQL },
+  { version: 143, name: 'agent-reference-sheets', sql: POSTGRES_AGENT_REFERENCE_SHEET_SQL },
+  { version: 144, name: 'sheet-details', sql: POSTGRES_SHEET_DETAILS_SQL },
+  { version: 145, name: 'owner-scoped-thread-views', sql: `
+DROP TABLE auditor_thread_views;
+CREATE TABLE mod_thread_views (
+  ref UUID PRIMARY KEY,
+  owner_mod_id TEXT NOT NULL REFERENCES mod_lifecycle(mod_id) ON DELETE CASCADE,
+  scope_id TEXT NOT NULL, resource_id TEXT NOT NULL, setting_name TEXT NOT NULL,
+  view_text TEXT NOT NULL
+);` },
+  { version: 146, name: 'mod-conversation-cleanup', sql: `
+CREATE TABLE mod_conversation_cleanup (
+  owner_mod_id TEXT NOT NULL, conversation_id TEXT NOT NULL,
+  PRIMARY KEY(owner_mod_id, conversation_id)
+);` },
+  { version: 147, name: 'scoped-project-skill-assignments', sql: `
+ALTER TABLE project_directive_skills
+  DROP CONSTRAINT project_directive_skills_pkey,
+  ADD COLUMN audience TEXT NOT NULL DEFAULT 'recipient' CHECK (audience IN ('recipient','participant','assignee')),
+  ADD COLUMN agent_id TEXT REFERENCES agents(id) ON DELETE CASCADE,
+  ADD UNIQUE NULLS NOT DISTINCT (owner_id,project_id,skill_id,audience,agent_id);` },
+  { version: 148, name: "forge-archive-inputs", sql: POSTGRES_FORGE_INPUTS_SQL },
+  { version: 149, name: 'dream-opt-in-defaults', sql: `
+ALTER TABLE dream_settings ALTER COLUMN enabled SET DEFAULT FALSE,
+  ALTER COLUMN promote_to_memory SET DEFAULT FALSE;
+-- Preserve the formerly implicit global opt-in only on upgrade, never overwrite a choice.
+INSERT INTO settings_meta(key,value_json,updated_at)
+SELECT 'brain-memory:promote-dreams','true',CURRENT_TIMESTAMP
+WHERE current_setting('burrow.upgrading', true) = 'yes'
+ON CONFLICT (key) DO NOTHING;
+` },
 ]);

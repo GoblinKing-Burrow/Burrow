@@ -1,8 +1,13 @@
+import { executionHostRows, validRemoteTargetId } from './execution-host-identity.mjs';
+import { checkPromptEnvelope } from './request-resource-budgets.mjs';
+import { redactThreadRefs } from './calling-thread-grants.mjs';
 import { DEFAULT_PROCESS_TIMEOUT_MS } from './process-execution-timeout.mjs';
 import { fork } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { isCoreResponseOverflow } from './core-api-dispatch.mjs';
 import { randomUUID } from 'node:crypto';
 import { redactProtectedText } from './redaction.mjs';
+import { validSharedParticipantTags } from './mod-shared-subscriptions.mjs';
 import { remoteTelemetryConfiguration } from './remote-telemetry-configuration.mjs';
 
 const CHILD_PATH = fileURLToPath(new URL('./mod-host-child.mjs', import.meta.url));
@@ -98,7 +103,7 @@ const SYSTEM_CONTROLLER_ERROR_CODES = new Set([
   'remote_process_failed', 'remote_filesystem_failed', 'remote_configuration_failed',
   'gateway_not_connected', 'gateway_not_ready', 'gateway_disconnected', 'gateway_dispatch_failed',
   'gateway_configuration_failed', 'gateway_configuration_timeout', 'gateway_operation_id_mismatch',
-  'gateway_terminal_evidence_missing', 'operation_id_conflict', 'operation_in_progress',
+  'outcome_unknown', 'operation_acceptance_not_persisted', 'gateway_terminal_evidence_missing', 'operation_id_conflict', 'operation_in_progress',
   'protected_delivery_binding_invalid', 'protected_redelivery_forbidden',
   'operation_correlation_conflict', 'operation_correlation_missing',
   'telemetry_configuration_invalid', 'telemetry_endpoint_invalid', 'telemetry_headers_invalid',
@@ -193,8 +198,7 @@ function projectModLog(args, protectedValues) {
   const consume = size => { remaining -= size; if (remaining < 0 || --nodes < 0) throw new Error('mod_log_too_large'); };
   // Include brackets in URL matches: an exact-value replacement in userinfo
   // must not interrupt parsing and leave a query/auth suffix intact.
-  const text = value => redactProtectedText(value, protectedValues)
-    .replace(/audit-thread-v1:[0-9a-f-]{36}/gi, '[redacted]')
+  const text = value => redactThreadRefs(redactProtectedText(value, protectedValues), '[redacted]')
     .replace(/\b[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s<>"'(){}]+/g, modLogLocation)
     .replace(/\b((?:proxy-authorization|authorization)\s*[:=]?\s*(?:Bearer|Basic)\s+)[^\s"',;\]}]+/gi, '$1[redacted]')
     .replace(/\b((?:proxy-authorization|authorization|cookie|set-cookie|x-api-key)\s*:\s*)[^\r\n"'}]+/gi, '$1[redacted]');
@@ -233,11 +237,11 @@ function projectModLog(args, protectedValues) {
 }
 
 const STORE_METHODS = Object.freeze({
-  settings: Object.freeze({ get: 'get', set: 'set', delete: 'delete', keys: 'listKeys' }),
+  settings: Object.freeze({ get: 'get', set: 'set', delete: 'delete', keys: 'listKeys', getVersioned: 'getVersioned', compareAndSet: 'compareAndSet' }),
   secrets: Object.freeze({ get: 'getSecret', set: 'setSecret', clear: 'clearSecret', has: 'hasSecret' }),
 });
 
-export function startModHost({ mod, store, logger = console, systemCapability = null, modAuthority = null, capabilities = null, capabilityTimeoutMs = null, modelCapabilityTimeoutMs = null, activationTimeoutMs = operationalTimeout('BURROW_MOD_ACTIVATION_TIMEOUT_MS', 10_000), routeTimeoutMs = operationalTimeout('BURROW_MOD_ROUTE_TIMEOUT_MS', DEFAULT_MOD_ROUTE_TIMEOUT_MS), cleanupTimeoutMs = operationalTimeout('BURROW_MOD_CLEANUP_TIMEOUT_MS', 5_000), systemProcessWatchdogGraceMs = SYSTEM_PROCESS_WATCHDOG_GRACE_MS, onUnavailable = null, onSystemControllerReady = null, onSystemControllerUnavailable = null, deferRuntimeLogging = false } = {}) {
+export function startModHost({ mod, store, logger = console, systemCapability = null, modAuthority = null, operationHolds = null, capabilities = null, capabilityTimeoutMs = null, modelCapabilityTimeoutMs = null, activationTimeoutMs = operationalTimeout('BURROW_MOD_ACTIVATION_TIMEOUT_MS', 10_000), routeTimeoutMs = operationalTimeout('BURROW_MOD_ROUTE_TIMEOUT_MS', DEFAULT_MOD_ROUTE_TIMEOUT_MS), cleanupTimeoutMs = operationalTimeout('BURROW_MOD_CLEANUP_TIMEOUT_MS', 5_000), systemProcessWatchdogGraceMs = SYSTEM_PROCESS_WATCHDOG_GRACE_MS, onUnavailable = null, onSystemControllerReady = null, onSystemControllerUnavailable = null, deferRuntimeLogging = false } = {}) {
   if (!store) throw hostError('mod_store_required', mod?.id);
   const child = fork(CHILD_PATH, [], { stdio: ['ignore', 'pipe', 'pipe', 'ipc'], serialization: 'advanced' });
   const pending = new Map();
@@ -283,6 +287,7 @@ export function startModHost({ mod, store, logger = console, systemCapability = 
   const pendingSystemProcess = new Map();
   const pendingSystemConfiguration = new Map();
   const pendingSystemHostDescriptions = new Map();
+  const pendingOutputPages = new Map();
   const pendingSystemHostLists = new Map();
   const pendingCodex = new Map();
   // Native processes live between RPCs. Keep only their transport identities,
@@ -299,6 +304,16 @@ export function startModHost({ mod, store, logger = console, systemCapability = 
       || !result || typeof result !== 'object') return;
     // A response about another operation is not terminal evidence for this one.
     if (result.operationId != null && result.operationId !== entry.operationId) return;
+    if (entry.action === 'open' && result.readProtocol === 1) {
+      entry.nativeSession.sequenced = true;
+      entry.nativeSession.readProof = result.readProof;
+    }
+    if (entry.nativeSession.sequenced) {
+      if (entry.action === 'read' && entry.ack && entry.proofMatches && result.operationId === entry.operationId
+        && result.sequence === entry.sequence && result.acknowledged === true && result.done === true)
+        nativeSessions.delete(entry.sessionKey);
+      return;
+    }
     if ((entry.action === 'read' && result.done === true)
       || (entry.action === 'close' && result.closed === true)) nativeSessions.delete(entry.sessionKey);
   }
@@ -328,8 +343,7 @@ export function startModHost({ mod, store, logger = console, systemCapability = 
     if (!capabilities || !["listBoardProjects", "listBoardTasks", "readBoardTask", "updateBoardTask", "listGroupRooms", "readGroupRoom", "sendGroupMessage", "requestModConversationV1", "registerContinuity", "recallContinuity", "requestCoreApi", "readPinTask", "managementInventory", "managementSubmit", "managementOperation", "readRuntimeDiagnostics", "listOwnedAgents", "createOwnedAgent", "readOwnedAgent", "updateOwnedAgent", "removeOwnedAgent", "getOwnedAgentReferenceImage", "putOwnedAgentReferenceImage", "removeOwnedAgentReferenceImage", "listAgents", "listAgentRunCompletions", "readAgentRunActivity", "getOperatorIdentity", "getOperatorTimezone", "requestOperatorDecision", "readOperatorDecision", "listOperatorDecisions", "listOperatorDecisionEvents", "listConversations", "readConversation", "listModels", "generateText", "submitGeneration", "readGeneration", "minionCatalog", "submitMinion", "readMinion", "cancelMinion", "registerFollowThrough", "completeFollowThrough", "submitExternalTurn", "readExternalTurn", "readExternalTurnAttachment", "cancelExternalTurn", "createExternalSession", "readExternalSessionModel", "setExternalSessionModel", "getForgeImageStatus", "createForgeImage", "readForgeImageJob", "publishForgeImageJob", "getForgeReferenceImage", "putForgeReferenceImage", "removeForgeReferenceImage", "listScheduledJobs", "readScheduledJob", "createScheduledJob", "updateScheduledJob", "deleteScheduledJob", "listScheduledJobRuns", "triggerScheduledJob"].includes(message.method)) {
       child.send({ type: "capability-result", requestId, error: "mod_capability_unavailable" }, () => {}); return;
     }
-    // Capability methods validate their own inputs; transport does not impose a
-    // smaller arbitrary envelope than the model/provider or archive reader.
+    // Recheck the serialized request independently of the child.
     activeCapabilities.set(requestId, { controller, parentInvocationId, method: message.method, startedAt: Date.now() });
     const configuredTimeout = message.method === "generateText" ? modelCapabilityTimeoutMs : capabilityTimeoutMs;
     const deadline = message.method === 'requestCoreApi' ? 0 : Number(configuredTimeout);
@@ -338,6 +352,7 @@ export function startModHost({ mod, store, logger = console, systemCapability = 
       : null;
     let onAbort;
     try {
+      checkPromptEnvelope(message);
       // Install rejection before invoking even a synchronous reader. Deferring
       // invocation also catches synchronous throws and already-aborted signals.
       const cancelled = new Promise((_, reject) => {
@@ -384,11 +399,30 @@ export function startModHost({ mod, store, logger = console, systemCapability = 
     } catch (error) {
       // Adapter abort errors can win the race; preserve the host cancellation cause.
       if (controller.signal.aborted) error = controller.signal.reason || hostError("mod_capability_cancelled");
-      if (!closing && child.connected) child.send({ type: "capability-result", requestId, ...capabilityErrorEnvelope(error) }, () => {});
+      // A child-provided code or diagnostic is not evidence of a Core overflow.
+      const overflow = invocation && message.method === 'requestCoreApi' && isCoreResponseOverflow(error);
+      if (overflow) invocation.overflow ??= { receipt: randomUUID(), error };
+      if (!closing && child.connected) child.send({ type: "capability-result", requestId, ...capabilityErrorEnvelope(error),
+        ...(overflow ? { overflowReceipt: invocation.overflow.receipt } : {}) }, () => {});
     } finally { controller.signal.removeEventListener("abort", onAbort); clearTimeout(timer); if (activeCapabilities.get(requestId)?.controller === controller) activeCapabilities.delete(requestId); }
   }
   const cancelInvocationCapabilities = requestId => { for (const entry of activeCapabilities.values()) if (entry.parentInvocationId === requestId) entry.controller.abort(hostError("mod_capability_cancelled")); };
   const pendingSystemFilesystem = new Map();
+  const operationIdentity = (kind, requestId, operationId, targetId, tool) => ({
+    kind, modId: mod.id, controllerInstanceId, requestId, operationId, targetId, tool,
+  });
+  const persistOperation = identity => {
+    const { operationId, targetId } = identity;
+    if (operationHolds?.hasOperation(mod.id, operationId, targetId) || (tracksDispatch &&
+      [...pendingSystemProcess.values(), ...pendingSystemFilesystem.values()].some(entry =>
+        entry.operationId === operationId && entry.targetId === targetId))) {
+      throw Object.assign(hostError('operation_in_progress'), { retryable: false });
+    }
+    if (!supportsRestoredLookup || !operationHolds) return false;
+    try { operationHolds.persist(identity); return true; }
+    catch { throw Object.assign(hostError('operation_acceptance_not_persisted'), { retryable: false }); }
+  };
+  const unknownOperationOutcome = () => Object.assign(hostError('outcome_unknown'), { retryable: false });
   const rejectSystemProcesses = (code = 'remote_process_controller_unavailable', { preserveOperations = false } = {}) => {
     const error = hostError(code);
     for (const [requestId, entry] of pendingSystemProcess) {
@@ -396,7 +430,7 @@ export function startModHost({ mod, store, logger = console, systemCapability = 
       clearTimeout(entry.watchdogTimer);
       entry.abortSignal?.removeEventListener?.('abort', entry.cancel);
       entry.clientSettled = true;
-      entry.reject(error);
+      entry.reject(entry.tracksDispatch && !child.connected ? unknownOperationOutcome() : error);
       // Rejecting a caller is not proof that the child handler terminated.
       // Keep its identity until the matching result or host shutdown/exit.
       if (!preserveOperations) pendingSystemProcess.delete(requestId);
@@ -407,6 +441,8 @@ export function startModHost({ mod, store, logger = console, systemCapability = 
     pendingSystemHostDescriptions.clear();
     for (const entry of pendingSystemHostLists.values()) { clearTimeout(entry.timer); entry.reject(error); }
     pendingSystemHostLists.clear();
+    for (const entry of pendingOutputPages.values()) { clearTimeout(entry.timer); entry.reject(error); }
+    pendingOutputPages.clear();
     for (const [requestId, entry] of pendingCodex) {
       clearTimeout(entry.timer);
       entry.clientSettled = true;
@@ -423,7 +459,7 @@ export function startModHost({ mod, store, logger = console, systemCapability = 
     for (const [requestId, entry] of pendingSystemFilesystem) {
       entry.abortSignal?.removeEventListener?.('abort', entry.cancel);
       entry.clientSettled = true;
-      entry.reject(error);
+      entry.reject(entry.tracksDispatch && !child.connected ? unknownOperationOutcome() : error);
       if (!preserveOperations) pendingSystemFilesystem.delete(requestId);
     }
   };
@@ -442,13 +478,19 @@ export function startModHost({ mod, store, logger = console, systemCapability = 
       catch { error = hostError(invalid); }
     } else {
       error = hostError(safeSystemControllerError(message.error, fallback));
-      terminal = message.operationState === 'terminal' || message.operationState === 'not-started';
+      if (error.code === 'outcome_unknown') error.retryable = false;
+      terminal = message.ok === false && error.code !== 'outcome_unknown' && ['terminal', 'not-started'].includes(message.operationState);
     }
     clearTimeout(entry.dispatchTimer);
     clearTimeout(entry.watchdogTimer);
     entry.abortSignal?.removeEventListener?.('abort', entry.cancel);
     const clientSettled = entry.clientSettled;
     entry.clientSettled = true;
+    if (terminal && entry.durable) {
+      const identity = operationIdentity(entry.tool ? 'filesystem' : 'process', requestId, entry.operationId, entry.targetId, entry.tool ?? 'shell_exec');
+      try { terminal = operationHolds.clearTerminal({ ...identity, state: message.ok ? 'terminal' : message.operationState }); }
+      catch { terminal = false; logger.warn?.('core_operation_hold_cleanup_failed'); }
+    }
     if (terminal) {
       entries.delete(requestId);
       // A deliberate same-identity replay may return terminal evidence for an
@@ -456,16 +498,56 @@ export function startModHost({ mod, store, logger = console, systemCapability = 
       // Not-started proves only this call did not run; it cannot retire prior work.
       if (message.ok === true || message.operationState === 'terminal') {
         for (const [oldId, old] of entries) {
-          if (old.clientSettled && old.operationId === entry.operationId && old.targetId === entry.targetId && old.tool === entry.tool)
+          if (!old.durable && old.clientSettled && old.operationId === entry.operationId && old.targetId === entry.targetId && old.tool === entry.tool)
             entries.delete(oldId);
         }
       }
     }
     if (!clientSettled) { if (error) entry.reject(error); else entry.resolve(result); }
   };
+  // Restored holds have no execution payload or live caller. Probe using a
+  // separate IPC request and keep the original controller/request IDs intact.
+  let supportsRestoredLookup = false;
+  let tracksDispatch = false;
+  let restoredProbe = null;
+  let restoredRetry = null;
+  let restoredIndex = 0;
+  const lookupAvailable = () => supportsRestoredLookup && activationCommitted && systemControllerReady
+    && !admissionsPaused && !closing && !stopped && child.connected;
+  function scheduleRestoredLookup() {
+    if (restoredRetry || restoredProbe || !lookupAvailable() || !operationHolds?.restoredForMod?.(mod.id)?.length) return;
+    restoredRetry = setTimeout(async () => {
+      restoredRetry = null;
+      if (!lookupAvailable() || !modAuthority) return;
+      try { await modAuthority.assertAllowed(mod.id, 'execution-provider-v1'); }
+      catch { scheduleRestoredLookup(); return; }
+      if (!lookupAvailable() || restoredProbe) return;
+      const records = operationHolds.restoredForMod(mod.id);
+      if (!records.length) return;
+      const original = records[restoredIndex++ % records.length];
+      const requestId = randomUUID();
+      const finish = () => {
+        if (restoredProbe?.requestId !== requestId) return;
+        clearTimeout(restoredProbe.timer);
+        restoredProbe = null;
+        scheduleRestoredLookup();
+      };
+      const timer = setTimeout(finish, 8_000);
+      timer.unref?.();
+      restoredProbe = { requestId, original, timer, finish };
+      try {
+        child.send({ type: 'system-controller-restored-lookup', protocol: systemCapability,
+          controllerInstanceId, requestId, original }, error => { if (error) finish(); });
+      } catch { finish(); }
+    }, 1_000);
+    restoredRetry.unref?.();
+  }
   const revokeSystemController = (code) => {
+    clearTimeout(restoredRetry);
+    clearTimeout(restoredProbe?.timer);
+    restoredRetry = restoredProbe = null;
     const shutdown = code === 'system_controller_shutdown';
-    const options = { preserveOperations: !shutdown && !stopped };
+    const options = { preserveOperations: !shutdown && (!stopped || (tracksDispatch && !closing)) };
     rejectSystemProcesses(shutdown ? 'remote_process_controller_closed' : 'remote_process_controller_unavailable', options);
     rejectSystemFilesystems(shutdown ? 'remote_native_filesystem_controller_closed' : 'remote_native_filesystem_controller_unavailable', options);
     if (!systemControllerReady) return;
@@ -553,9 +635,12 @@ export function startModHost({ mod, store, logger = console, systemCapability = 
         if (!stopped) child.kill('SIGKILL');
         return;
       }
+      tracksDispatch = message.tracksDispatch === true || message.restoredLookup === true;
+      supportsRestoredLookup = message.restoredLookup === true;
       systemControllerReady = true;
       systemControllerRegistered = true;
       try {
+        scheduleRestoredLookup();
         onSystemControllerReady?.(createSystemControllerProxy());
       } catch {
         // IPC EventEmitter callbacks are outside loadMods' async try/catch.
@@ -605,7 +690,18 @@ export function startModHost({ mod, store, logger = console, systemCapability = 
       if (message.ok === true) {
         settleNativeSession(entry, message.result);
         if (!entry.clientSettled) entry.resolve(message.result);
-      } else if (!entry.clientSettled) entry.reject(hostError('codex_remote_rpc_failed'));
+      } else if (!entry.clientSettled) entry.reject(hostError(entry.action === 'read' && message.interrupted === true
+        ? 'native_read_interrupted' : 'codex_remote_rpc_failed'));
+      return;
+    }
+    if (message?.type === 'system-controller-output-result') {
+      if (message.protocol !== systemCapability || message.controllerInstanceId !== controllerInstanceId) return;
+      const entry = pendingOutputPages.get(message.requestId);
+      if (!entry || message.targetId !== entry.targetId || message.operationId !== entry.operationId) return;
+      pendingOutputPages.delete(message.requestId);
+      clearTimeout(entry.timer);
+      if (!message.ok || message.result?.operationId !== entry.operationId) entry.reject(hostError('output_unavailable'));
+      else entry.resolve(message.result);
       return;
     }
     if (message?.type === 'system-controller-host-list-result') {
@@ -615,12 +711,8 @@ export function startModHost({ mod, store, logger = console, systemCapability = 
       pendingSystemHostLists.delete(message.requestId);
       clearTimeout(entry.timer);
       if (message.ok !== true) entry.reject(hostError(message.unsupported === true ? 'remote_host_listing_unsupported' : 'remote_host_listing_failed'));
-      else if (!Array.isArray(message.result)
-        || message.result.some(row => !row || typeof row !== 'object' || Array.isArray(row)
-          || typeof row.id !== 'string' || !row.id.trim() || row.id.length > 240
-          || (row.name != null && (typeof row.name !== 'string' || row.name.length > 240))))
-        entry.reject(hostError('remote_host_listing_invalid'));
-      else entry.resolve(message.result.map(row => ({ id: row.id, name: row.name || row.id })));
+      else if (!Array.isArray(message.result)) entry.reject(hostError('remote_host_listing_invalid'));
+      else entry.resolve(executionHostRows(message.result));
       return;
     }
     if (message?.type === 'system-controller-host-description-result') {
@@ -638,6 +730,19 @@ export function startModHost({ mod, store, logger = console, systemCapability = 
           entry.resolve(result === null ? null : jsonObject(result, 'remote_host_description_invalid'));
         } catch { entry.reject(hostError('remote_host_description_invalid')); }
       }
+      return;
+    }
+    if (message?.type === 'system-controller-restored-lookup-result') {
+      const probe = restoredProbe;
+      if (!probe || !lookupAvailable() || message.protocol !== systemCapability
+        || message.controllerInstanceId !== controllerInstanceId || message.requestId !== probe.requestId) return;
+      try {
+        const evidence = message.evidence;
+        if (evidence?.state === 'terminal' && Object.keys(probe.original).every(key => evidence[key] === probe.original[key])) {
+          operationHolds.clearTerminal(evidence);
+        }
+      } catch { logger.warn?.('core_operation_hold_cleanup_failed'); }
+      finally { probe.finish(); }
       return;
     }
     if (message?.type === 'system-controller-process-result') {
@@ -676,7 +781,12 @@ export function startModHost({ mod, store, logger = console, systemCapability = 
       routes.agentDeletedSupported = agentDeletedHandler;
       // Older hosts without shared registration remain compatible.
       if (message.sharedContext !== undefined && typeof message.sharedContext !== 'boolean') { rejectActivation(hostError('mod_activation_failed')); return; }
+      routes.projectActivitySupported = message.projectActivity === true;
       routes.sharedContextSupported = message.sharedContext === true;
+      if (message.sharedContextParticipantTags !== undefined) {
+        if (!routes.sharedContextSupported || !validSharedParticipantTags(message.sharedContextParticipantTags)) { rejectActivation(hostError('mod_activation_failed')); return; }
+        routes.sharedContextParticipantTags = Object.freeze([...message.sharedContextParticipantTags]);
+      }
       routes.tools = message.tools;
       activationSucceeded = true;
       resolveActivation(routes);
@@ -698,6 +808,14 @@ export function startModHost({ mod, store, logger = console, systemCapability = 
     if (message.error) {
       const diagnostic = message.diagnostic && typeof message.diagnostic === 'object' && /^[a-z0-9_]{1,80}$/.test(String(message.diagnostic.errorCode || ''))
         ? { errorCode: String(message.diagnostic.errorCode), errorType: ['Error','TypeError','RangeError'].includes(message.diagnostic.errorType) ? message.diagnostic.errorType : 'Error', stage: 'mod_route' } : null;
+      if (entry.overflow && message.overflowReceipt === entry.overflow.receipt) {
+        const error = entry.overflow.error;
+        error.message = 'core_api_response_too_large: Outcome unknown. Verify before retrying; the operation may have completed.';
+        error.details = { outcome: 'unknown', retrySafe: false };
+        error.diagnostic = { errorCode: error.code, errorType: 'Error', stage: 'mod_route' };
+        entry.reject(error);
+        return;
+      }
       const error = hostError('mod_route_failed');
       if (diagnostic) error.diagnostic = diagnostic;
       const status = Number(message.statusCode);
@@ -706,7 +824,7 @@ export function startModHost({ mod, store, logger = console, systemCapability = 
     } else {
       try { entry.resolve((entry.routeId === 'agent-run-completion' || entry.routeId === 'agent-deleted' || entry.routeId === 'minion-completion' || entry.routeId === 'operator-decision-changed')
         ? (message.result == null ? null : validateJsonBody(message.result))
-        : (entry.routeId === 'agent-context' || entry.routeId === 'shared-context') ? message.result
+        : (entry.routeId === 'project-activity' || entry.routeId === 'agent-context' || entry.routeId === 'shared-context') ? message.result
           : entry.routeId?.startsWith('diagnostic-') || entry.routeId?.startsWith('secret-reference-') || entry.routeId?.startsWith('tool:')
             ? validateJsonBody(message.result) : validateRouteResult(message.result)); }
       catch { entry.reject(hostError('mod_route_response_invalid')); }
@@ -730,11 +848,10 @@ export function startModHost({ mod, store, logger = console, systemCapability = 
   });
   child.once('exit', (code, signal) => {
     stopped = true;
-    // IPC disconnect can mark this host unavailable before exit. Its eventual
-    // process exit is the terminal ownership boundary, even if that earlier
-    // notification makes markUnavailable below a no-op.
-    rejectSystemProcesses('remote_process_controller_closed');
-    rejectSystemFilesystems('remote_native_filesystem_controller_closed');
+    // Controller exit cannot prove a remote operation terminated. Preserve
+    // dispatch-aware holds; legacy controllers retain their prior exit boundary.
+    rejectSystemProcesses('remote_process_controller_closed', { preserveOperations: tracksDispatch && !closing });
+    rejectSystemFilesystems('remote_native_filesystem_controller_closed', { preserveOperations: tracksDispatch && !closing });
     exitDetails = { exitCode: code, signal: signal || null };
     clearTimeout(disconnectTimer);
     clearTimeout(activationTimer);
@@ -834,14 +951,17 @@ export function startModHost({ mod, store, logger = console, systemCapability = 
         const nativeSession = action === 'open' ? {} : nativeSessions.get(sessionKey);
         if (action === 'open' && sessionKey) nativeSessions.set(sessionKey, nativeSession);
         return new Promise((resolve, reject) => {
-          const entry = { resolve, reject, action, operationId, sessionKey, nativeSession, clientSettled: false, timer: null };
+          const entry = { resolve, reject, action, operationId, sessionKey, nativeSession,
+            proofMatches: Boolean(nativeSession?.readProof && nativeSession.readProof === request.params?.readProof),
+            ack: request.params?.ack === true, sequence: request.params?.sequence, clientSettled: false, timer: null };
           entry.timer = setTimeout(() => {
             entry.clientSettled = true;
             // Retain late open correlation: a close sent before a delayed open
             // response cannot establish that the subsequently opened process died.
             if (action !== 'open') pendingCodex.delete(requestId);
             reject(hostError('codex_rpc_timeout'));
-          }, finiteTimeout(routeTimeoutMs, DEFAULT_MOD_ROUTE_TIMEOUT_MS));
+          }, Math.min(finiteTimeout(routeTimeoutMs, DEFAULT_MOD_ROUTE_TIMEOUT_MS),
+            action === 'read' && entry.proofMatches ? 5000 : Infinity));
           pendingCodex.set(requestId, entry);
           child.send({ type: 'system-controller-codex', protocol: systemCapability, controllerInstanceId, requestId, request }, error => {
             if (!error || pendingCodex.get(requestId) !== entry) return;
@@ -856,7 +976,7 @@ export function startModHost({ mod, store, logger = console, systemCapability = 
         if (!modAuthority) throw hostError('mod_authority_forbidden');
         await modAuthority.assertAllowed(mod.id, 'execution-provider-v1');
         if (admissionsPaused || !systemControllerReady || closing || stopped || !child.connected) return null;
-        if (typeof targetId !== 'string' || !targetId.trim() || targetId.length > 240) return null;
+        if (!validRemoteTargetId(targetId)) return null;
         const requestId = randomUUID();
         return new Promise((resolve, reject) => {
           const timer = setTimeout(() => {
@@ -893,27 +1013,49 @@ export function startModHost({ mod, store, logger = console, systemCapability = 
           });
         });
       },
+      async readProcessOutput({ targetId, operationId, outputCaller, stream, offsetBytes, maxBytes }) {
+        if (!modAuthority) throw hostError('mod_authority_forbidden');
+        await modAuthority.assertAllowed(mod.id, 'execution-provider-v1');
+        if (admissionsPaused || !systemControllerReady || closing || stopped || !child.connected
+          || !validRemoteTargetId(targetId) || !/^shell-[a-f0-9]{24}$/.test(operationId)
+          || !/^[a-f0-9]{64}$/.test(outputCaller)) throw hostError('output_unavailable');
+        const requestId = randomUUID();
+        return new Promise((resolve, reject) => {
+          const fail = () => {
+            if (!pendingOutputPages.delete(requestId)) return;
+            clearTimeout(timer);
+            reject(hostError('output_unavailable'));
+          };
+          const timer = setTimeout(fail, 7000).unref();
+          pendingOutputPages.set(requestId, { targetId, operationId, timer, resolve, reject });
+          child.send({ type: 'system-controller-output', protocol: systemCapability, controllerInstanceId,
+            requestId, targetId, operationId, outputCaller, stream, offsetBytes, maxBytes }, error => { if (error) fail(); });
+        });
+      },
       async executeProcess(request = {}, { abortSignal = null } = {}) {
         if (!modAuthority) throw hostError('mod_authority_forbidden');
         await modAuthority.assertAllowed(mod.id, 'execution-provider-v1');
         if (admissionsPaused) return Promise.reject(Object.assign(hostError('mod_busy'), { statusCode: 409 }));
         if (!systemControllerReady || closing || stopped || !child.connected) return Promise.reject(hostError('remote_process_controller_unavailable'));
         const operationId = String(request.operationId || '');
-        const targetId = String(request.targetId || '');
+        const targetId = request.targetId;
         const parentRunId = String(request.parentRunId || '');
         const toolCallId = String(request.toolCallId || '');
-        if (!operationId || !targetId || !parentRunId || !toolCallId || !request.process || typeof request.process !== 'object' || Array.isArray(request.process)) return Promise.reject(hostError('remote_process_request_invalid'));
+        if (!operationId || !validRemoteTargetId(targetId) || !parentRunId || !toolCallId || !request.process || typeof request.process !== 'object' || Array.isArray(request.process)) return Promise.reject(hostError('remote_process_request_invalid'));
         let operation;
         const traceContext = traceContextCarrier(request.traceContext);
         const telemetryConfiguration = remoteTelemetryConfiguration(request.telemetryConfiguration);
         try {
           operation = JSON.parse(JSON.stringify({ operationId, targetId, parentRunId, toolCallId, process: request.process,
+            ...(request.outputCaller ? { outputCaller: request.outputCaller } : {}),
             ...(traceContext ? { traceContext } : {}),
             ...(telemetryConfiguration ? { telemetryConfiguration } : {}),
             ...(request.protectedBindingMetadata ? { protectedBindingMetadata: request.protectedBindingMetadata } : {}),
             ...(request.protectedValues ? { protectedValues: request.protectedValues } : {}) }));
         } catch { return Promise.reject(hostError('remote_process_request_invalid')); }
         const requestId = randomUUID();
+        if (abortSignal?.aborted) throw hostError('remote_process_aborted');
+        const durable = persistOperation(operationIdentity('process', requestId, operationId, targetId, 'shell_exec'));
         return new Promise((resolve, reject) => {
           const cancel = () => {
             const entry = pendingSystemProcess.get(requestId);
@@ -925,7 +1067,7 @@ export function startModHost({ mod, store, logger = console, systemCapability = 
               // not terminal proof. A late child result still owns this entry.
               entry.clientSettled = true;
               abortSignal?.removeEventListener?.('abort', cancel);
-              reject(hostError('remote_process_cancel_timeout'));
+              reject(entry.tracksDispatch ? unknownOperationOutcome() : hostError('remote_process_cancel_timeout'));
             }, finiteTimeout(systemProcessWatchdogGraceMs, SYSTEM_PROCESS_WATCHDOG_GRACE_MS));
             entry.watchdogTimer.unref?.();
             if (child.connected) child.send({ type: 'system-controller-process-cancel', protocol: systemCapability, controllerInstanceId, requestId, operationId, targetId }, () => {});
@@ -940,7 +1082,7 @@ export function startModHost({ mod, store, logger = console, systemCapability = 
           // same cancellation/grace path as Stop, including unknown outcome.
           const dispatchTimer = setTimeout(cancel, Math.min(2_147_483_647, finiteTimeout(request.process.timeoutMs, DEFAULT_PROCESS_TIMEOUT_MS) + grace));
           dispatchTimer.unref?.();
-          pendingSystemProcess.set(requestId, { operationId, targetId, resolve, reject, abortSignal, cancel, dispatchTimer, watchdogTimer: null, clientSettled: false });
+          pendingSystemProcess.set(requestId, { tracksDispatch, durable, operationId, targetId, resolve, reject, abortSignal, cancel, dispatchTimer, watchdogTimer: null, clientSettled: false });
           abortSignal?.addEventListener?.('abort', cancel, { once: true });
           child.send({ type: 'system-controller-process-execute', protocol: systemCapability, controllerInstanceId, requestId, operation }, (error) => {
             const entry = pendingSystemProcess.get(requestId);
@@ -961,11 +1103,11 @@ export function startModHost({ mod, store, logger = console, systemCapability = 
         if (admissionsPaused) return Promise.reject(Object.assign(hostError('mod_busy'), { statusCode: 409 }));
         if (!systemControllerReady || closing || stopped || !child.connected) return Promise.reject(hostError('remote_native_filesystem_controller_unavailable'));
         const operationId = String(request.operationId || '');
-        const targetId = String(request.targetId || '');
+        const targetId = request.targetId;
         const parentRunId = String(request.parentRunId || '');
         const toolCallId = String(request.toolCallId || '');
         const tool = String(request.operation?.tool || '');
-        if (!operationId || !targetId || !parentRunId || !toolCallId || !NATIVE_FILESYSTEM_TOOLS.has(tool)) return Promise.reject(hostError('remote_filesystem_request_invalid'));
+        if (!operationId || !validRemoteTargetId(targetId) || !parentRunId || !toolCallId || !NATIVE_FILESYSTEM_TOOLS.has(tool)) return Promise.reject(hostError('remote_filesystem_request_invalid'));
         let operation;
         const traceContext = traceContextCarrier(request.traceContext);
         const telemetryConfiguration = remoteTelemetryConfiguration(request.telemetryConfiguration);
@@ -974,6 +1116,8 @@ export function startModHost({ mod, store, logger = console, systemCapability = 
           operation = { operationId, targetId, parentRunId, toolCallId, tool, arguments: args, ...(traceContext ? { traceContext } : {}), ...(telemetryConfiguration ? { telemetryConfiguration } : {}) };
         } catch { return Promise.reject(hostError('remote_filesystem_request_invalid')); }
         const requestId = randomUUID();
+        if (abortSignal?.aborted) throw hostError('remote_filesystem_aborted');
+        const durable = persistOperation(operationIdentity('filesystem', requestId, operationId, targetId, tool));
         return new Promise((resolve, reject) => {
           const cancel = () => {
             const entry = pendingSystemFilesystem.get(requestId);
@@ -981,10 +1125,10 @@ export function startModHost({ mod, store, logger = console, systemCapability = 
             entry.clientSettled = true;
             abortSignal?.removeEventListener?.('abort', cancel);
             if (child.connected) child.send({ type: 'system-controller-filesystem-cancel', protocol: systemCapability, controllerInstanceId, requestId, operationId, targetId }, () => {});
-            reject(hostError('remote_filesystem_aborted'));
+            reject(entry.tracksDispatch ? unknownOperationOutcome() : hostError('remote_filesystem_aborted'));
           };
           if (abortSignal?.aborted) { reject(hostError('remote_filesystem_aborted')); return; }
-          pendingSystemFilesystem.set(requestId, { operationId, targetId, tool, resolve, reject, abortSignal, cancel, clientSettled: false });
+          pendingSystemFilesystem.set(requestId, { tracksDispatch, durable, operationId, targetId, tool, resolve, reject, abortSignal, cancel, clientSettled: false });
           abortSignal?.addEventListener?.('abort', cancel, { once: true });
           child.send({ type: 'system-controller-filesystem-execute', protocol: systemCapability, controllerInstanceId, requestId, operation }, (error) => {
             const entry = pendingSystemFilesystem.get(requestId);
@@ -1049,6 +1193,10 @@ export function startModHost({ mod, store, logger = console, systemCapability = 
     });
   }
 
+  function reportSharedContextFailure(reason) {
+    emitModEvent(logger, 'mod_shared_context_skipped', { modId, reason }, 'warn');
+  }
+
   function invokeTool(name, argumentsValue, caller, options = {}) {
     return invoke(`tool:${name}`, { arguments: argumentsValue, caller }, options);
   }
@@ -1067,6 +1215,7 @@ export function startModHost({ mod, store, logger = console, systemCapability = 
     capabilities?.suspendContinuity?.();
     return () => {
       admissionsPaused = false;
+      scheduleRestoredLookup();
       if (!closing && !stopped && !unavailable) capabilities?.resumeContinuity?.();
     };
   }
@@ -1082,6 +1231,7 @@ export function startModHost({ mod, store, logger = console, systemCapability = 
   function commitActivation() {
     if (!isAvailable()) return false;
     activationCommitted = true;
+    scheduleRestoredLookup();
     return true;
   }
 
@@ -1106,5 +1256,5 @@ export function startModHost({ mod, store, logger = console, systemCapability = 
     return closePromise;
   }
 
-  return { child, activated, commitActivation, supportsCallingThreadEvidence: capabilities?.supportsCallingThreadEvidence === true, get hasRunCompletionHandler() { return runCompletionHandler; }, get hasMinionCompletionHandler() { return minionCompletionHandler; }, get hasAgentDeletedHandler() { return agentDeletedHandler; }, get hasOperatorDecisionHandler() { return operatorDecisionHandler; }, isAvailable, get exitDetails() { return exitDetails; }, outputDiagnostics, pauseAdmissions, invoke, invokeTool, resolveProtectedReference, close, exited, closed, pendingCount: () => pending.size, activeOperationCount, pendingDiagnostics: () => [...activeCapabilities.values()].map(({ method, startedAt }) => ({ kind: "capability", operation: method, status: "pending", elapsedMs: Math.max(0, Date.now() - startedAt) })), pendingSystemProcessCount: () => pendingSystemProcess.size, pendingSystemFilesystemCount: () => pendingSystemFilesystem.size, controllerInstanceId };
+  return { child, activated, commitActivation, reportSharedContextFailure, callingThreadRoute: mod.manifest?.callingThreadRoute, supportsCallingThreadEvidence: capabilities?.supportsCallingThreadEvidence === true, get hasRunCompletionHandler() { return runCompletionHandler; }, get hasMinionCompletionHandler() { return minionCompletionHandler; }, get hasAgentDeletedHandler() { return agentDeletedHandler; }, get hasOperatorDecisionHandler() { return operatorDecisionHandler; }, isAvailable, get exitDetails() { return exitDetails; }, outputDiagnostics, pauseAdmissions, invoke, invokeTool, resolveProtectedReference, close, exited, closed, pendingCount: () => pending.size, activeOperationCount, pendingDiagnostics: () => [...activeCapabilities.values()].map(({ method, startedAt }) => ({ kind: "capability", operation: method, status: "pending", elapsedMs: Math.max(0, Date.now() - startedAt) })), pendingSystemProcessCount: () => pendingSystemProcess.size, pendingSystemFilesystemCount: () => pendingSystemFilesystem.size, controllerInstanceId };
 }
