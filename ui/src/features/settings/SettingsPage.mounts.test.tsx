@@ -4,8 +4,10 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { Settings } from './SettingsPage';
 import { ConfirmProvider } from '../../app/ConfirmDialog';
 import { api } from '../../app/api';
-import type { Agent, SettingsTab } from '../../app/types';
+import type { Agent, SavedProvider, SettingsTab } from '../../app/types';
 import type { ModContribution } from '../../app/apiTargets';
+import { accountStatusOrderKey, readAccountRailPreferences } from '../../app/accountOrderStorage';
+import { AccountStatus, AccountStatusV2 } from '../panels/AccountStatus';
 vi.mock('../../app/api', async (original) => ({
   ...(await original<typeof import('../../app/api')>()),
   api: vi.fn(),
@@ -33,6 +35,7 @@ vi.mock('./ModSettingsHostFixture', () => ({
 vi.mock('./SystemStatsRail', () => ({ SystemStatsRail: () => null }));
 afterEach(() => {
   cleanup();
+  localStorage.removeItem(accountStatusOrderKey);
   vi.resetAllMocks();
   loadModSettingsContributions.mockResolvedValue([]);
 });
@@ -160,7 +163,7 @@ it('shows agent options from active rail selections without focusing a dropdown'
         : { wizardStep: 'ready' },
   );
   function Parent() {
-    const [leftSinglePanel, setLeftSinglePanel] = useState<'agents' | 'workspace'>('agents');
+    const [leftSinglePanel, setLeftSinglePanel] = useState<'agents' | 'none'>('agents');
     const [leftRailLayout, setLeftRailLayout] = useState<'single' | 'divided'>('single');
     return (
       <Settings
@@ -178,34 +181,30 @@ it('shows agent options from active rail selections without focusing a dropdown'
           leftRailLayout,
           setLeftRailLayout,
           leftTopPanel: 'agents',
-          leftBottomPanel: 'workspace',
+          leftBottomPanel: 'none',
           rightRailLayout: 'single',
-          rightSinglePanel: 'workspace',
+          rightSinglePanel: 'none',
           rightTopPanel: 'agents',
-          rightBottomPanel: 'workspace',
+          rightBottomPanel: 'none',
         } as unknown as ComponentProps<typeof Settings>)}
       />
     );
   }
   render(<Parent />);
   fireEvent.click(screen.getByRole('button', { name: 'Rail panels' }));
-  expect(screen.getByText('Agent panel options').closest('[data-family="rails"]')).toBeTruthy();
+  const agentList = screen.getByRole('list', { name: 'Reorder Agents' });
+  const selector = screen.getByLabelText('Panel options');
+  expect(agentList.closest('.settings-prototype-overflow')).toBe(
+    selector.closest('.settings-prototype-overflow'),
+  );
+  expect(selector.closest('label')?.nextElementSibling?.contains(agentList)).toBe(true);
   fireEvent.focus(screen.getByLabelText('Right · panel'));
   expect(screen.getByText('Agent panel options')).toBeTruthy();
   fireEvent.change(screen.getByLabelText('Left · panel'), {
-    target: { value: 'workspace' },
+    target: { value: 'none' },
   });
   expect(screen.queryByText('Agent panel options')).toBeNull();
-  expect(
-    screen.getByRole('heading', { name: 'Rail Panels' }).closest('.settings-content-bounded'),
-  ).toBeNull();
-  const single = screen
-    .getByRole('heading', { name: 'Rail Panels' })
-    .closest('[data-composition="single"]');
-  expect(single?.querySelectorAll(':scope > .settings-blank-column')).toHaveLength(1);
-  expect(single?.firstElementChild?.classList.contains('settings-prototype-configuration')).toBe(
-    true,
-  );
+  expect(selector.closest('.settings-prototype-overflow')).toBeTruthy();
   fireEvent.change(screen.getByLabelText('Left · layout'), {
     target: { value: 'divided' },
   });
@@ -213,6 +212,129 @@ it('shows agent options from active rail selections without focusing a dropdown'
   expect(
     screen.getByText('Agent panel options').closest('[data-composition="paired"]'),
   ).toBeTruthy();
+});
+
+it('shares visibility and cross-provider order from the column 3 selector with both account rails', async () => {
+  vi.mocked(api).mockResolvedValue({ wizardStep: 'ready', usage: { windows: [] } });
+  localStorage.setItem(accountStatusOrderKey, JSON.stringify(['open-a', 'remote', 'open-b']));
+  const providers: SavedProvider[] = (
+    [
+      ['claude', 'Personal Claude', 'anthropic-messages', true],
+      ['open-b', 'Work OpenAI', 'openai-responses', true],
+      ['open-a', 'Personal OpenAI', 'openai-responses', true],
+      ['api-key', 'API key only', 'openai-responses', false],
+    ] as const
+  ).map(([id, provider, apiType, oauthConfigured]) => ({
+    id,
+    provider,
+    apiType,
+    oauthConfigured,
+    apiKey: '',
+    url: '',
+    models: [],
+  }));
+  const view = (
+    <ConfirmProvider>
+      <Settings
+        {...({
+          tab: 'general',
+          setTab: vi.fn(),
+          agents: [],
+          selected: { id: '', name: '' },
+          savedProviders: providers,
+          onOperatorProfileChanged: vi.fn(),
+          leftSinglePanel: 'none',
+          rightSinglePanel: 'system',
+          leftRailLayout: 'single',
+          rightRailLayout: 'single',
+        } as unknown as ComponentProps<typeof Settings>)}
+      />
+      <AccountStatus providers={providers} />
+      <AccountStatusV2 providers={providers} />
+    </ConfirmProvider>
+  );
+  const { container, unmount } = render(view);
+  const railOrder = () =>
+    ['.account-card .account-top b', '.account-line .account-top b'].map((selector) =>
+      [...container.querySelectorAll(selector)].map((name) => name.textContent),
+    );
+  fireEvent.click(screen.getByRole('button', { name: 'Rail panels' }));
+  const selector = screen.getByLabelText('Panel options');
+  const configuration = screen
+    .getByRole('heading', { name: 'Rail Panels' })
+    .closest('.settings-prototype-configuration');
+  const options = selector.closest('.settings-prototype-overflow');
+  expect(configuration?.nextElementSibling).toBe(options);
+  expect(configuration?.contains(selector)).toBe(false);
+  expect(configuration?.contains(screen.getByLabelText('Left · panel'))).toBe(true);
+  expect(configuration?.contains(screen.getByLabelText('Right · panel'))).toBe(true);
+  expect((selector as HTMLSelectElement).value).toBe('agents');
+  fireEvent.change(selector, { target: { value: 'accounts' } });
+  const accountSettings = screen.getByRole('list', { name: 'Reorder Accounts' });
+  expect(accountSettings.closest('.settings-prototype-overflow')).toBe(options);
+  expect(selector.closest('label')?.nextElementSibling?.contains(accountSettings)).toBe(true);
+  expect(within(accountSettings).queryByRole('combobox')).toBeNull();
+  expect(
+    container.querySelectorAll('.account-card[draggable], .account-line[draggable]'),
+  ).toHaveLength(0);
+  expect(within(accountSettings).getAllByRole('checkbox')).toHaveLength(3);
+  expect(railOrder()).toEqual(
+    Array.from({ length: 2 }, () => ['Personal OpenAI', 'Work OpenAI', 'Personal Claude']),
+  );
+
+  const claude = within(accountSettings).getByRole('listitem', { name: /^Personal Claude,/ });
+  const openAI = within(accountSettings).getByRole('listitem', { name: /^Personal OpenAI,/ });
+  expect(claude.getAttribute('draggable')).toBe('true');
+  expect(claude.querySelector('.agent-sidebar-order-handle')?.textContent?.trim()).toBe('⠿');
+  const dataTransfer = { setData: vi.fn(), getData: () => 'claude' };
+  fireEvent.dragStart(claude, { dataTransfer });
+  fireEvent.dragOver(openAI, { dataTransfer });
+  expect(openAI.classList.contains('drop-target')).toBe(true);
+  fireEvent.drop(openAI, { dataTransfer });
+  expect(dataTransfer.setData).toHaveBeenCalledWith('text/plain', 'claude');
+  expect(railOrder()).toEqual(
+    Array.from({ length: 2 }, () => ['Personal Claude', 'Personal OpenAI', 'Work OpenAI']),
+  );
+  const announcement = screen.getByRole('status', { name: 'Accounts order update' });
+  expect(announcement.textContent).toBe('Personal Claude moved to position 1 of 3.');
+  claude.focus();
+  fireEvent.keyDown(claude, { altKey: true, key: 'ArrowDown' });
+  expect(document.activeElement).toBe(claude);
+  expect(announcement.textContent).toBe('Personal Claude moved to position 2 of 3.');
+  fireEvent.keyDown(claude, { altKey: true, key: 'ArrowUp' });
+  expect(document.activeElement).toBe(claude);
+  expect(announcement.textContent).toBe('Personal Claude moved to position 1 of 3.');
+  fireEvent.keyDown(claude, { altKey: true, key: 'ArrowDown' });
+  expect(railOrder()).toEqual(
+    Array.from({ length: 2 }, () => ['Personal OpenAI', 'Personal Claude', 'Work OpenAI']),
+  );
+  expect(readAccountRailPreferences().order).toEqual(['open-a', 'remote', 'claude', 'open-b']);
+  fireEvent.click(screen.getByRole('checkbox', { name: 'Show Personal Claude' }));
+  expect(railOrder()).toEqual(Array.from({ length: 2 }, () => ['Personal OpenAI', 'Work OpenAI']));
+  expect(readAccountRailPreferences().hiddenIds).toEqual(['claude']);
+  expect(claude.getAttribute('aria-label')).toContain('position 2 of 3');
+  fireEvent.change(selector, { target: { value: 'agents' } });
+  expect(screen.queryByRole('list', { name: 'Reorder Accounts' })).toBeNull();
+
+  unmount();
+  const reloaded = render(view);
+  fireEvent.click(screen.getByRole('button', { name: 'Rail panels' }));
+  fireEvent.change(screen.getByLabelText('Panel options'), { target: { value: 'accounts' } });
+  expect(
+    (screen.getByRole('checkbox', { name: 'Show Personal Claude' }) as HTMLInputElement).checked,
+  ).toBe(false);
+  fireEvent.click(screen.getByRole('checkbox', { name: 'Show Personal Claude' }));
+  await waitFor(() =>
+    expect(reloaded.container.querySelectorAll('.account-top b')).toHaveLength(6),
+  );
+  expect(
+    [...reloaded.container.querySelectorAll('.account-line .account-top b')].map(
+      (name) => name.textContent,
+    ),
+  ).toEqual(['Personal OpenAI', 'Personal Claude', 'Work OpenAI']);
+  for (const checkbox of screen.getAllByRole('checkbox', { name: /^Show / }))
+    fireEvent.click(checkbox);
+  expect(screen.getAllByText('All accounts are hidden in Rail panels settings.')).toHaveLength(2);
 });
 
 it('places Skills navigation in the supplied card without duplicating it in the workspace', async () => {

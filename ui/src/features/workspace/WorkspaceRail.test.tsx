@@ -2,7 +2,7 @@ import { cleanup, fireEvent, render, screen, within } from '@testing-library/rea
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Agent } from '../../app/types';
 import { childStreamId } from '../../app/useRuntimeSelection';
-import { AgentsPanel, WorkspacePanel, WorkspaceRail } from './WorkspaceRail';
+import { AgentsPanel, WorkspaceRail } from './WorkspaceRail';
 import { RightRail } from '../panels/RightRail';
 
 const agent: Agent = {
@@ -15,8 +15,6 @@ const agent: Agent = {
   model: 'gpt-test',
   effort: 'medium',
   temperature: 0.7,
-  workspace: '/workspace',
-  files: [],
   subagents: [
     { id: 'child', name: 'Child', avatar: 'C', activity: 'Working', context: 3, stream: 'child' },
   ],
@@ -393,7 +391,7 @@ describe('configurable rails', () => {
   const railProps = {
     collapsed: false,
     topPanel: 'agents' as const,
-    bottomPanel: 'workspace' as const,
+    bottomPanel: 'accounts' as const,
     renderPanel,
     onExpand: vi.fn(),
     onCollapse: vi.fn(),
@@ -403,13 +401,13 @@ describe('configurable rails', () => {
   it('renders the selected top panel across the full left rail without a divider', () => {
     render(<WorkspaceRail {...railProps} layout="top" />);
     expect(screen.getByText('agents panel')).toBeTruthy();
-    expect(screen.queryByText('workspace panel')).toBeNull();
+    expect(screen.queryByText('accounts panel')).toBeNull();
     expect(screen.queryByRole('button', { name: 'Resize left rail panels' })).toBeNull();
   });
 
   it('renders the selected bottom panel across the full right rail without a divider', () => {
     render(<RightRail {...railProps} layout="bottom" />);
-    expect(screen.getByText('workspace panel')).toBeTruthy();
+    expect(screen.getByText('accounts panel')).toBeTruthy();
     expect(screen.queryByText('agents panel')).toBeNull();
     expect(screen.queryByRole('button', { name: 'Resize right rail panels' })).toBeNull();
   });
@@ -419,7 +417,7 @@ describe('configurable rails', () => {
       const view = render(<Rail {...railProps} layout="single" singlePanel="system" />);
       expect(screen.getByText('system panel')).toBeTruthy();
       expect(screen.queryByText('agents panel')).toBeNull();
-      expect(screen.queryByText('workspace panel')).toBeNull();
+      expect(screen.queryByText('accounts panel')).toBeNull();
       expect(view.container.querySelector('.resize-divider')).toBeNull();
       view.unmount();
     }
@@ -428,7 +426,7 @@ describe('configurable rails', () => {
   it('keeps both panels and the divider in divided mode', () => {
     render(<WorkspaceRail {...railProps} layout="divided" />);
     expect(screen.getByText('agents panel')).toBeTruthy();
-    expect(screen.getByText('workspace panel')).toBeTruthy();
+    expect(screen.getByText('accounts panel')).toBeTruthy();
     expect(screen.getByRole('separator', { name: 'Resize left rail panels' })).toBeTruthy();
   });
 });
@@ -571,7 +569,7 @@ it('renders Menagerie image portraits on native agent cards', () => {
           id: 'gerald',
           name: 'Gerald',
           modAgent: {
-            ownerModId: 'burrow-menagerie',
+            ownerModId: 'arbitrary-mod',
             capabilities: {},
             visibility: { agents: true },
           },
@@ -627,20 +625,24 @@ it.each(['regular', 'compact'] as const)(
   },
 );
 
-it('keeps expansion for non-Menagerie mod agents and hides it for residents in the general panel', () => {
+it('expands only Mod agents with the explicit Minion capability', () => {
   render(
     <AgentsPanel
       agents={[
         {
           ...agent,
-          modAgent: { ownerModId: 'other-mod', capabilities: {}, visibility: { agents: true } },
+          modAgent: {
+            ownerModId: 'engineering-mod',
+            capabilities: { minions: true },
+            visibility: { agents: true },
+          },
         },
         {
           ...agent,
           id: 'kerning',
           name: 'Kerning',
           modAgent: {
-            ownerModId: 'burrow-menagerie',
+            ownerModId: 'arbitrary-mod',
             capabilities: {},
             visibility: { agents: true },
           },
@@ -730,36 +732,4 @@ describe.each(['regular', 'compact'] as const)('agent status in %s view', (view)
       expect(onSelectAgent).toHaveBeenCalledWith(displayed);
     },
   );
-});
-
-it('renders listing failures in the existing workspace panel and retains usable stale files', () => {
-  const onOpenFile = vi.fn();
-  const selected = {
-    ...agent,
-    files: [{ name: 'SOUL.md', path: 'SOUL.md', type: 'file' as const }],
-  };
-  const { rerender } = render(
-    <WorkspacePanel
-      selected={{ ...agent, files: [] }}
-      onOpenFile={onOpenFile}
-      listingError="Could not refresh workspace files."
-    />,
-  );
-  expect(screen.getByRole('status').textContent).toBe('Could not refresh workspace files.');
-  rerender(
-    <WorkspacePanel
-      selected={selected}
-      onOpenFile={onOpenFile}
-      listingError="Could not refresh workspace files."
-      listingStale
-    />,
-  );
-  expect(screen.getByRole('status').textContent).toContain(
-    'Showing last complete listing (stale).',
-  );
-  fireEvent.click(screen.getByRole('button', { name: /SOUL.md/ }));
-  expect(onOpenFile).toHaveBeenCalledWith(selected.files[0]);
-  rerender(<WorkspacePanel selected={selected} onOpenFile={onOpenFile} />);
-  expect(screen.queryByRole('status')).toBeNull();
-  expect(screen.getByRole('button', { name: /SOUL.md/ })).toBeTruthy();
 });

@@ -55,15 +55,13 @@ it('keeps the other participant’s live row when one participant’s answer is 
     model: '',
     effort: '',
     temperature: 0,
-    workspace: '',
-    files: [],
     subagents: [],
   }));
   const view = render(<GroupChannelsPage channelId={channel.id} agents={agents} />, {
     wrapper: ConfirmProvider,
   });
   await screen.findByText('Alpha streaming');
-  const viewport = within(view.container.querySelector<HTMLElement>('.group-messages')!);
+  const viewport = within(view.container.querySelector<HTMLElement>('.chat-messages')!);
   const betaRow = viewport.getByText('Beta streaming').closest('.message');
   expect(betaRow).toBeTruthy();
   expect(screen.getByRole('button', { name: 'Stop alpha' })).toBeTruthy();

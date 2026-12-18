@@ -9,13 +9,13 @@ import { UnsavedChangesProvider, useUnsavedNavigation } from './app/UnsavedChang
 import { useBrowserTabTitle } from './app/browserTab';
 import { useAppMutations } from './app/useAppMutations';
 import { useModelSelectionWriter } from './app/useModelSelectionWriter';
-import { useConfirm } from './app/ConfirmDialog';
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { PointerEvent } from 'react';
 import type { Agent, Page, PanelId, SettingsTab } from './app/types';
 import { api, type RuntimeHealth, type SetupStatus } from './app/api';
 
 import { useModDiscovery } from './app/useModDiscovery';
+import { useModSessionLabels } from './features/chat/modSessionLabels';
 import { ModPanelHost } from './features/mods/ModPanelHost';
 import {
   clampRailSplit,
@@ -30,14 +30,9 @@ import { useRuntimeDashboard } from './app/useRuntimeDashboard';
 import { useRuntimeAgents } from './app/useRuntimeAgents';
 import { agentRailActivity } from './app/agentRailActivity';
 import { childStreamId, useRuntimeSelection } from './app/useRuntimeSelection';
-import {
-  AgentsPanel,
-  SystemPanel,
-  WorkspacePanel,
-  WorkspaceRail,
-} from './features/workspace/WorkspaceRail';
+import { AgentsPanel, SystemPanel, WorkspaceRail } from './features/workspace/WorkspaceRail';
 import { RightRail } from './features/panels/RightRail';
-import { AccountStatus } from './features/panels/AccountStatus';
+import { AccountStatus, AccountStatusV2 } from './features/panels/AccountStatus';
 import { Chat } from './features/chat/ChatPage';
 import type { BackgroundMinion } from './features/chat/chatActivityProjection';
 import { ChatModelSelector } from './features/chat/ChatModelSelector';
@@ -46,14 +41,12 @@ import {
   conversationAgent,
   useConversationSettings,
 } from './features/chat/useConversationSettings';
-import { Editor } from './features/chat/WorkspaceEditor';
 import { useChatRun } from './features/chat/useChatRun';
 import { useChatComposers } from './features/chat/useChatComposers';
 import { ChatComposerDialogs } from './features/chat/ChatComposerDialogs';
 import { AppStatusBar, DocumentTabs } from './app/AppChrome';
 import { OperatorDecisions } from './features/decisions/OperatorDecisions';
 
-import { useWorkspaceFiles } from './features/workspace/useWorkspaceFiles';
 import { useChatSession } from './features/chat/useChatSession';
 import { observeConversationOperator } from './features/chat/chatConversationCache';
 const Settings = lazy(() =>
@@ -145,8 +138,10 @@ function AppContent() {
     );
     setPage('chat');
   };
-  // Burrow is a single local runtime. Node Goblin integrations are explicit mod-owned APIs.
-  const { modPanels, taskViews, modArchives, modsLoaded } = useModDiscovery();
+  const { modPanels, taskViews, modArchives, activeMods, sessionLabelEndpoints, modsLoaded } =
+    useModDiscovery();
+  const activeOwners = new Set((activeMods ?? []).map(({ modId }) => modId));
+  const sessionLabels = useModSessionLabels(sessionLabelEndpoints);
   const [activeModId, setActiveModId] = useState<string | null>(null);
   const activeMod = modPanels.find((mod) => mod.modId === activeModId);
   useEffect(() => {
@@ -195,25 +190,6 @@ function AppContent() {
     rightSinglePanel,
     setRightSinglePanel,
   } = usePersistedLayout();
-  const workspacePanelVisible =
-    page === 'chat' &&
-    !activeMod &&
-    ((!leftCollapsed &&
-      (leftRailLayout === 'divided'
-        ? leftTopPanel === 'workspace' || leftBottomPanel === 'workspace'
-        : leftSinglePanel === 'workspace')) ||
-      (!rightCollapsed &&
-        (rightRailLayout === 'divided'
-          ? rightTopPanel === 'workspace' || rightBottomPanel === 'workspace'
-          : rightSinglePanel === 'workspace')));
-  const { workspaceFiles, workspaceListingError, workspaceListingStale, openFile, saveFile } =
-    useWorkspaceFiles({
-      tabs,
-      selectedAgentId,
-      setTabs,
-      setActiveTabId,
-      pollingEnabled: workspacePanelVisible,
-    });
   const {
     composerResetGeneration,
     isAttachmentScopeCurrent,
@@ -261,6 +237,7 @@ function AppContent() {
   const runtimeProviders = useRef([]);
   const { agents, setAgents, refreshAgents, registryState, registryError, registryStale } =
     useRuntimeAgents({
+      activeOwners,
       selectedAgentId,
       setSelectedAgentId,
       selectedStreamId,
@@ -295,8 +272,6 @@ function AppContent() {
     model: '',
     effort: '',
     temperature: 0.7,
-    workspace: '',
-    files: [],
     subagents: [],
   };
   const {
@@ -383,7 +358,7 @@ function AppContent() {
   const roomId = activeTab.kind === 'group' ? activeTab.channelId : undefined;
   const resourceAgentId = selected.resourceId ?? selectedAgentId;
   const nativePrivate = Boolean(loadedSelected && !loadedSelected.modAgent);
-  const inChat = page === 'chat' && !activeMod && activeTab.kind !== 'file';
+  const inChat = page === 'chat' && !activeMod;
   const settings = useConversationSettings(
     !inChat
       ? null
@@ -522,22 +497,8 @@ function AppContent() {
     setAttachment,
   });
 
-  const confirmDiscard = useConfirm();
-  const closeTab = async (id: string) => {
+  const closeTab = (id: string) => {
     if (id === 'chat') return;
-    const tab = tabs.find((item) => item.id === id);
-    if (
-      tab?.kind === 'file' &&
-      tab.savedContent !== undefined &&
-      tab.content !== tab.savedContent &&
-      !(await confirmDiscard({
-        title: 'Discard unsaved edits?',
-        message: `Close ${tab.label} without saving?`,
-        confirmLabel: 'Discard edits',
-        tone: 'danger',
-      }))
-    )
-      return;
     setTabs((all) => all.filter((tab) => tab.id !== id));
     if (activeTabId === id) setActiveTabId('chat');
   };
@@ -693,9 +654,10 @@ function AppContent() {
       </main>
     );
   }
-  const ownerPanels = ownerPanelsForAgents(railAgents, ownerContributions);
+  const ownerPanels = ownerPanelsForAgents(railAgents, activeMods ?? []);
   const renderRailPanel = (panel: PanelId) => {
     const ownerModId = ownerPanelModId(panel);
+    if (ownerModId && !ownerPanels.some(({ id }) => id === panel)) return null;
     if (panel === 'agents' || ownerModId)
       return (
         <AgentsPanel
@@ -722,15 +684,7 @@ function AppContent() {
           providerConnectionStatus={providerConnectionStatus}
         />
       );
-    if (panel === 'workspace')
-      return (
-        <WorkspacePanel
-          selected={{ ...selected, files: workspaceFiles }}
-          onOpenFile={openFile}
-          listingError={workspaceListingError}
-          listingStale={workspaceListingStale}
-        />
-      );
+    if (panel === 'accounts-v2') return <AccountStatusV2 providers={savedProviders} />;
     if (panel === 'accounts') return <AccountStatus providers={savedProviders} />;
     return (
       <div className="panel-body">
@@ -926,6 +880,7 @@ function AppContent() {
           <ChatModelSelector
             section="room"
             selected={selected}
+            sessionLabels={sessionLabels.get(selected.resourceId ?? selected.id)}
             savedProviders={savedProviders}
             updateAgent={updateAgent}
             sessions={sessions}
@@ -1078,6 +1033,7 @@ function AppContent() {
               }}
               onAgentsChanged={refreshAgents}
               availablePanels={ownerPanels}
+              activeModOwners={activeOwners}
               leftTopPanel={leftTopPanel}
               setLeftTopPanel={setLeftTopPanel}
               leftBottomPanel={leftBottomPanel}
@@ -1110,9 +1066,7 @@ function AppContent() {
                 onSelect={setActiveTabId}
                 onClose={closeTab}
               />
-              {activeTab.kind === 'file' ? (
-                <Editor tab={activeTab} setTabs={setTabs} onSave={saveFile} />
-              ) : activeTab.kind === 'group' && activeTab.channelId ? (
+              {activeTab.kind === 'group' && activeTab.channelId ? (
                 <GroupChannelsPage
                   key={activeTab.channelId}
                   channelId={activeTab.channelId}
@@ -1147,6 +1101,7 @@ function AppContent() {
                     ) ?? selected
                   }
                   parent={selected}
+                  sessionLabels={sessionLabels.get(selected.resourceId ?? selected.id)}
                   agents={agents}
                   operator={operatorProfile}
                   draft={draft}

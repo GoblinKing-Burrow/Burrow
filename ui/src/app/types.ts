@@ -6,12 +6,6 @@ export type SettingsTab =
   | 'connections'
   | 'mods'
   | `mod-settings:${string}:${string}`;
-export type FileNode = {
-  name: string;
-  path: string;
-  type: 'file' | 'directory';
-  children?: FileNode[];
-};
 export type ContextEvidence = {
   scope?: 'latest-request' | 'historical' | 'reconstructed' | null;
   requestEstimatedTokens?: number | null;
@@ -67,6 +61,7 @@ export type ModAgentMetadata = {
   ownerModId: string;
   capabilities: {
     a2a?: boolean;
+    minions?: boolean;
     forge?: boolean;
     brains?: boolean;
     mcp?: boolean;
@@ -110,8 +105,6 @@ export type Agent = AgentExecutionConfiguration & {
   persistent?: { enabled: boolean; hours: number };
   thinkingMode?: string | null;
   temperature: number;
-  workspace: string;
-  files: FileNode[];
   subagents: Subagent[];
   minionScope?: 'agent' | 'session';
   minionCoverage?: 'current' | 'stale' | 'unavailable' | 'deferred';
@@ -122,23 +115,15 @@ export type Agent = AgentExecutionConfiguration & {
 export type Tab = {
   id: string;
   label: string;
-  kind: 'chat' | 'file' | 'group';
+  kind: 'chat' | 'group';
   channelId?: string;
-  path?: string;
-  content?: string;
-  fileLoaded?: boolean;
-  fileLoading?: boolean;
-  fileError?: string;
-  fileLoadId?: string;
-  savedContent?: string;
-  workspaceAgentId?: string;
   targetId?: string;
 };
 export type PanelId =
   | 'none'
   | 'agents'
-  | 'workspace'
   | 'accounts'
+  | 'accounts-v2'
   | 'system'
   | `owner-agents:${string}`;
 export type PanelSlot = 'top' | 'bottom';

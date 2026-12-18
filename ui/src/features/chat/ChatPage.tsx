@@ -1,8 +1,6 @@
+import { ChatView } from './ChatView';
 import type { BackgroundMinion, BackgroundRuntimeActivity } from './chatActivityProjection';
-import {
-  loadSwitchboardSessionLabels,
-  type SwitchboardSessionLabel,
-} from './telegramSessionLabels';
+import { sessionDisplayLabel, type SessionLabels } from './modSessionLabels';
 import type { PersistentActivity } from './persistentRun';
 import type { ChatLiveStage } from './chatLiveStage';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -12,13 +10,12 @@ import type {
   ChatAttachment,
   ChatReplyReference,
   ProgressEntry,
+  SessionSummary,
   SessionTurn,
   ToolActivity,
 } from '../../app/api';
 import type { Agent, Subagent } from '../../app/types';
-import { useComposerHistory } from './useComposerHistory';
-import { ChatTranscript } from './ChatTranscript';
-import { ChatComposer, isComposerSlashCommand } from './ChatComposer';
+import { isComposerSlashCommand } from './ChatComposer';
 import type { ComposerInputHandle } from './ComposerInput';
 import { useLiveSteering } from './useLiveSteering';
 import { useChatInputs } from './useChatInputs';
@@ -37,6 +34,7 @@ type OperatorProfile = { name: string; avatar: string };
 export function Chat({
   selected,
   parent,
+  sessionLabels,
   agents,
   operator,
   draft,
@@ -82,6 +80,7 @@ export function Chat({
 }: {
   selected: Agent | Subagent;
   parent: Agent;
+  sessionLabels?: SessionLabels;
   agents?: Agent[];
   operator: OperatorProfile;
   draft: string;
@@ -134,41 +133,36 @@ export function Chat({
       ? selected.rootSessionId ||
         (selected.depth === 1 ? selected.parentSessionId || undefined : undefined)
       : undefined;
-  const [parentSessionLabel, setParentSessionLabel] = useState<{ id: string; label: string }>();
+  const parentAgentId = parent.resourceId ?? parent.id;
+  const [recordedParent, setRecordedParent] = useState<{
+    requestedAgentId: string;
+    session: SessionSummary;
+  }>();
   useEffect(() => {
     if (!parentSessionId) return;
     const controller = new AbortController();
-    void Promise.all([
-      loadSwitchboardSessionLabels([parentSessionId], controller.signal).catch(
-        () => new Map<string, SwitchboardSessionLabel>(),
-      ),
-      api<{ sessions: import('../../app/api').SessionSummary[] }>(
-        `/api/sessions?agentId=${encodeURIComponent(parent.resourceId ?? parent.id)}`,
-        { signal: controller.signal },
-      ).catch(() => undefined),
-    ])
-      .then(([labels, detail]) => {
+    void api<{ sessions: SessionSummary[] }>(
+      `/api/sessions?agentId=${encodeURIComponent(parentAgentId)}`,
+      { signal: controller.signal },
+    )
+      .then((detail) => {
+        const session = detail?.sessions?.find((row) => row.id === parentSessionId);
         if (!controller.signal.aborted)
-          setParentSessionLabel({
-            id: parentSessionId,
-            label:
-              detail?.sessions?.find((session) => session.id === parentSessionId)?.label ??
-              labels.get(parentSessionId)?.label ??
-              (parentSessionId === 'a2a' ? 'A2A' : parentSessionId),
-          });
+          setRecordedParent(session ? { requestedAgentId: parentAgentId, session } : undefined);
       })
-      .catch(() => {
-        /* The recorded session name remains available without Switchboard. */
-      });
+      .catch(() => {});
     return () => controller.abort();
-  }, [parentSessionId, parent.id, parent.resourceId]);
+  }, [parentSessionId, parentAgentId]);
   const parentSessionName =
     parentSessionId &&
-    (parentSessionLabel?.id === parentSessionId
-      ? parentSessionLabel.label
-      : parentSessionId === 'a2a'
-        ? 'A2A'
-        : parentSessionId);
+    sessionDisplayLabel(
+      recordedParent?.requestedAgentId === parentAgentId &&
+        recordedParent.session.id === parentSessionId
+        ? recordedParent.session
+        : { id: parentSessionId },
+      parentAgentId,
+      sessionLabels,
+    );
   const draftContext = `${selectedAgentId ?? ''}:${sessionId ?? ''}`;
   const [localDraft, setLocalDraft] = useState(draft);
   const localDraftRef = useRef(localDraft);
@@ -232,11 +226,7 @@ export function Chat({
     },
     [pending],
   );
-  const composerHistory = useComposerHistory(
-    composerDraft,
-    turns.filter((turn) => turn.role === 'user').map((turn) => turn.content ?? ''),
-    updateLocalDraft,
-  );
+
   const attachmentsRef = useRef(attached);
   attachmentsRef.current = attached;
   const steering = useLiveSteering(
@@ -445,88 +435,93 @@ export function Chat({
   );
 
   return (
-    <div className="chat-view">
-      <ChatTranscript
-        key={JSON.stringify([selected.id, sessionId])}
-        selected={selected}
-        parent={parent}
-        agents={agents}
-        parentSessionName={parentSessionName}
-        operator={operator}
-        isNewSession={isNewSession}
-        turns={transcriptTurns}
-        isLoading={isLoading}
-        onLoadOlder={onLoadOlder}
-        hasOlder={hasOlder}
-        isLoadingOlder={isLoadingOlder}
-        error={error}
-        onDismissError={onDismissError}
-        isSending={isSending}
-        activeRunId={activeRunId}
-        submittedMessage={
-          typeof submittedMessage === 'string' ? submittedMessage : pending?.draft.trim()
-        }
-        activeToolActivity={activeToolActivity}
-        liveProgress={liveProgress}
-        liveAnswer={liveAnswer}
-        liveStage={liveStage}
-        persistentActivity={persistentActivity}
-        a2aActivities={a2aActivities}
-        runtimeUserMessage={runtimeUserMessage}
-        runtimeUserMessageMetadata={runtimeUserMessageMetadata}
-        runtimeChildActivities={runtimeChildActivities}
-        backgroundActivities={backgroundActivities}
-        onOpenBackgroundMinion={onOpenBackgroundMinion}
-        attachmentAgentId={resourceAgentId ?? selected.id}
-        chatInputs={inputs.inputs}
-        onPromote={promote}
-        onReply={!selectionBlocked && sessionId && !('stream' in selected) ? stageReply : undefined}
-        onInputAction={inputAction}
-        showInputResume={inputs.holdMain === undefined}
-        inputActionPending={inputs.pending}
-      />
-
-      {intent !== 'queue_next' && !exactTargetAvailable && (
-        <p className="chat-promotion" role="status">
-          The selected run is no longer active. Choose Queue next or select an intent for the
-          current run.
-        </p>
-      )}
-      {inputs.error && (
-        <p className="error" role="alert">
-          {inputs.error}
-        </p>
-      )}
-      {promotion && (
-        <div className="chat-promotion" role="status">
-          Side answer staged for editing
-          <button onClick={() => setPromotion(null)}>Remove link</button>
-        </div>
-      )}
-      {steeringError && (
-        <p className="error" role="alert">
-          {steeringError}
-        </p>
-      )}
-      <ChatComposer
-        onChatSettings={onChatSettings}
-        chatSettingsOpen={chatSettingsOpen}
-        activeProjectId={activeProjectId}
-        onProjectChange={onProjectChange}
-        inputRef={composerInput}
-        reply={reply}
-        replyBlockedReason={replyBlockedReason}
-        onDismissReply={() => setStagedReply(null)}
-        draft={composerDraft}
-        setDraft={composerHistory.setDraft}
-        attached={attached}
-        onAttach={onAttach}
-        attachmentDisabledReason={
-          nativeMinionName ? `${nativeMinionName} minions accept text only.` : undefined
-        }
-        onRemoveAttachment={onRemoveAttachment}
-        disabled={false}
-        sendDisabled={
+    <ChatView
+      mode="direct"
+      scope={JSON.stringify([selected.id, sessionId])}
+      transcript={{
+        selected,
+        parent,
+        agents,
+        parentSessionName,
+        parentSessionId,
+        operator,
+        isNewSession,
+        turns: transcriptTurns,
+        isLoading,
+        onLoadOlder,
+        hasOlder,
+        isLoadingOlder,
+        error,
+        onDismissError,
+        isSending,
+        activeRunId,
+        submittedMessage:
+          typeof submittedMessage === 'string' ? submittedMessage : pending?.draft.trim(),
+        activeToolActivity,
+        liveProgress,
+        liveAnswer,
+        liveStage,
+        persistentActivity,
+        a2aActivities,
+        runtimeUserMessage,
+        runtimeUserMessageMetadata,
+        runtimeChildActivities,
+        backgroundActivities,
+        onOpenBackgroundMinion,
+        attachmentAgentId: resourceAgentId ?? selected.id,
+        chatInputs: inputs.inputs,
+        onPromote: promote,
+        onReply: !selectionBlocked && sessionId && !('stream' in selected) ? stageReply : undefined,
+        onInputAction: inputAction,
+        showInputResume: inputs.holdMain === undefined,
+        inputActionPending: inputs.pending,
+      }}
+      beforeComposer={
+        <>
+          {intent !== 'queue_next' && !exactTargetAvailable && (
+            <p className="chat-promotion" role="status">
+              The selected run is no longer active. Choose Queue next or select an intent for the
+              current run.
+            </p>
+          )}
+          {inputs.error && (
+            <p className="error" role="alert">
+              {inputs.error}
+            </p>
+          )}
+          {promotion && (
+            <div className="chat-promotion" role="status">
+              Side answer staged for editing
+              <button onClick={() => setPromotion(null)}>Remove link</button>
+            </div>
+          )}
+          {steeringError && (
+            <p className="error" role="alert">
+              {steeringError}
+            </p>
+          )}
+        </>
+      }
+      history={turns.filter((turn) => turn.role === 'user').map((turn) => turn.content ?? '')}
+      composer={{
+        draft: composerDraft,
+        setDraft: updateLocalDraft,
+        onChatSettings,
+        chatSettingsOpen,
+        activeProjectId: activeProjectId,
+        onProjectChange,
+        inputRef: composerInput,
+        reply,
+        replyBlockedReason,
+        onDismissReply: () => setStagedReply(null),
+        attached,
+        onAttach,
+        attachmentDisabledReason: nativeMinionName
+          ? `${nativeMinionName} minions accept text only.`
+          : undefined,
+        onRemoveAttachment,
+        disabled: false,
+        sendDisabled:
           selectionBlocked ||
           Boolean(pending) ||
           submitting ||
@@ -538,42 +533,35 @@ export function Chat({
                 : intent === 'side_question'
                   ? !exactTargetAvailable || inputs.generation === null
                   : inputs.generation === null))) ||
-          Boolean(promotion && inputs.generation === null)
-        }
-        steeringActive={isSending}
-        onResumeQueue={inputs.holdMain === true ? () => inputAction(null, 'resume') : undefined}
-        resumeQueueDisabled={selectionBlocked || Boolean(inputs.pending)}
-        showIntent={explicitDelivery && !reply}
-        busyIntent={intent}
-        onIntentChange={chooseIntent}
-        canSteer={Boolean(isSending && activeRunId && steeringReady)}
-        canAskSide={Boolean(isSending && activeRunId)}
-        onSend={sendLocalDraft}
-        selectedAgentId={selectedAgentId}
-        resourceAgentId={resourceAgentId}
-        sessionId={sessionId}
-        onCancel={onCancel}
-        onKeyDown={composerHistory.onKeyDown}
-        conversationTurns={transcriptTurns}
-        assistantName={selected.name}
-        operatorName={operator.name}
-        agentNames={
-          new Map([
-            [parent.id, parent.name],
-            [selected.id, selected.name],
-          ])
-        }
-        placeholder={
-          nativeMinionName
-            ? `Message ${nativeMinionName} minion (text only)…`
-            : isNewSession
-              ? `Message ${selected.name}…`
-              : 'Message the active agent…'
-        }
-      />
-    </div>
+          Boolean(promotion && inputs.generation === null),
+        steeringActive: isSending,
+        onResumeQueue: inputs.holdMain === true ? () => inputAction(null, 'resume') : undefined,
+        resumeQueueDisabled: selectionBlocked || Boolean(inputs.pending),
+        showIntent: explicitDelivery && !reply,
+        busyIntent: intent,
+        onIntentChange: chooseIntent,
+        canSteer: Boolean(isSending && activeRunId && steeringReady),
+        canAskSide: Boolean(isSending && activeRunId),
+        onSend: sendLocalDraft,
+        selectedAgentId,
+        resourceAgentId,
+        sessionId,
+        onCancel,
+        conversationTurns: transcriptTurns,
+        assistantName: selected.name,
+        operatorName: operator.name,
+        agentNames: new Map([
+          [parent.id, parent.name],
+          [selected.id, selected.name],
+        ]),
+        placeholder: nativeMinionName
+          ? `Message ${nativeMinionName} minion (text only)…`
+          : isNewSession
+            ? `Message ${selected.name}…`
+            : 'Message the active agent…',
+      }}
+    />
   );
 }
 
 export { ChatModelSelector } from './ChatModelSelector';
-export { Editor } from './WorkspaceEditor';

@@ -1,7 +1,7 @@
 import { Fragment, type ComponentProps, type Key, type ReactNode } from 'react';
 import { ChatMessage } from './ChatMessage';
 import { JumpToLatest } from './JumpToLatest';
-import type { useTranscriptScroll } from './useTranscriptScroll';
+import { useTranscriptScroll } from './useTranscriptScroll';
 
 export type TranscriptRow =
   | { key: Key; message: Omit<ComponentProps<typeof ChatMessage>, 'onReply'> }
@@ -9,37 +9,36 @@ export type TranscriptRow =
 
 type TranscriptSurfaceProps = {
   onReply?: ComponentProps<typeof ChatMessage>['onReply'];
-  mode: 'direct' | 'group';
-  scroll: ReturnType<typeof useTranscriptScroll>;
+  scroll: Parameters<typeof useTranscriptScroll>[0];
   busy: boolean;
   hasOlder?: boolean;
   isLoadingOlder?: boolean;
-  empty?: boolean;
   beforeRows?: ReactNode;
   rows: readonly (TranscriptRow | false)[];
   afterRows?: ReactNode;
 };
 
 export function TranscriptSurface({
-  mode,
   onReply,
   scroll,
   busy,
   hasOlder,
   isLoadingOlder,
-  empty,
   beforeRows,
   rows,
   afterRows,
 }: TranscriptSurfaceProps) {
-  const { messagesRef, showJumpToLatest, updateScrollIntent, loadOlder, jumpToLatest } = scroll;
-  const direct = mode === 'direct';
+  const { messagesRef, showJumpToLatest, updateScrollIntent, loadOlder, jumpToLatest } =
+    useTranscriptScroll(scroll);
+
+  // Live activity may arrive before the first saved message in either mode.
+  const empty = !busy && !scroll.isLoading && !scroll.isSending && !hasOlder && !rows.some(Boolean);
 
   return (
-    <div className={direct ? 'chat-transcript' : 'group-message-viewport'}>
+    <div className="chat-transcript">
       <div
-        className={direct ? `chat-messages${empty ? ' new-session-view' : ''}` : 'group-messages'}
-        data-follow-latest={direct ? !showJumpToLatest : undefined}
+        className={`chat-messages${empty ? ' new-session-view' : ''}`}
+        data-follow-latest={!showJumpToLatest}
         ref={messagesRef}
         onScroll={updateScrollIntent}
         aria-busy={busy}
@@ -53,7 +52,7 @@ export function TranscriptSurface({
             {hasOlder && (
               <button
                 type="button"
-                className={direct ? 'secondary' : undefined}
+                className="secondary"
                 disabled={isLoadingOlder}
                 onClick={loadOlder}
               >

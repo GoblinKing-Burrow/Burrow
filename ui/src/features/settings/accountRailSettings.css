@@ -1,0 +1,19 @@
+.account-rail-settings-list.agent-sidebar-order-list > div {
+  grid-template-columns: 18px minmax(0, 1fr);
+}
+.account-rail-visibility {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
+.account-rail-visibility small {
+  display: block;
+  color: var(--muted);
+}
+.account-rail-groups {
+  grid-column: 2;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+}

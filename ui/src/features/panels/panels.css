@@ -27,17 +27,6 @@
   border: 1px solid var(--line);
   border-radius: 9px;
   background: var(--surface-raised);
-  cursor: grab;
-}
-.account-card:active {
-  cursor: grabbing;
-}
-.account-card.dragging {
-  opacity: 0.45;
-}
-.account-card.drop-target {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 1px var(--accent);
 }
 .account-top b,
 .account-top small {
@@ -116,12 +105,6 @@
   color: var(--ok);
 }
 
-.account-status .account-card {
-  cursor: grab;
-}
-.account-status .account-card:active {
-  cursor: grabbing;
-}
 .account-status .account-connection-status {
   padding: 0;
   border: 0;
@@ -396,4 +379,61 @@
 
 [data-theme='violet-grove'] .account-status .account-meter .usage i {
   background: var(--ok);
+}
+
+.accounts-v2 > section {
+  flex: none;
+}
+.accounts-v2 h3 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  color: var(--accent);
+  font-size: 13px;
+}
+.accounts-v2 h3::after {
+  content: '';
+  flex: 1;
+  border-top: 1px solid var(--border, currentColor);
+  opacity: 0.45;
+}
+.accounts-v2 .account-line {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
+  padding: 9px 0;
+}
+.accounts-v2 .account-line + .account-line {
+  border-top: 1px solid color-mix(in srgb, var(--muted) 22%, transparent);
+}
+.accounts-v2 .account-resets-row {
+  flex-wrap: wrap;
+}
+.accounts-v2 .account-resets-row button {
+  margin-inline-start: auto;
+}
+
+.account-window-label {
+  grid-column: 1 / -1;
+  color: var(--muted);
+  font-size: 10px;
+  line-height: 1.15;
+  overflow-wrap: anywhere;
+}
+
+.antigravity-meters {
+  align-items: stretch;
+}
+
+.antigravity-meters .account-meter {
+  grid-row: span 3;
+  grid-template-rows: subgrid;
+}
+
+.accounts-v2 .account-top .antigravity-row-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }

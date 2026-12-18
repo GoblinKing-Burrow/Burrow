@@ -32,14 +32,27 @@ const agent = (id: string): Agent => ({
   model: '',
   effort: '',
   temperature: 0,
-  workspace: '',
-  files: [],
   subagents: [],
 });
 const room = (id = 'one', extra = {}) => ({
   channel: { id, name: `Room ${id}`, participantAgentIds: ['alpha'], turns: [], ...extra },
 });
 const textbox = () => screen.getByRole('textbox', { name: 'Message' });
+
+it('shows the shared watermark only in an empty room', async () => {
+  vi.mocked(api).mockImplementation(async (path) =>
+    path === '/api/settings/identities'
+      ? {}
+      : path.includes('/two')
+        ? room('two', { turns: [{ id: 'first', role: 'agent', content: 'Welcome' }] })
+        : room(),
+  );
+  const view = render(<GroupChannelsPage channelId="one" agents={[agent('alpha')]} />);
+  expect((await screen.findByAltText('Burrow')).closest('.new-session-empty')).toBeTruthy();
+  view.rerender(<GroupChannelsPage channelId="two" agents={[agent('alpha')]} />);
+  await screen.findByText('Welcome');
+  expect(screen.queryByAltText('Burrow')).toBeNull();
+});
 
 it('restores room drafts, staged files and replies without leaking mention suggestions', async () => {
   vi.mocked(api).mockImplementation(async (path) =>
@@ -67,7 +80,7 @@ it('restores room drafts, staged files and replies without leaking mention sugge
   await screen.findByText('Room one');
   expect((textbox() as HTMLTextAreaElement).value).toBe('@alpha room one');
   expect(screen.getByRole('button', { name: 'Remove draft.txt' })).toBeTruthy();
-  expect(document.querySelector('.group-composer .chat-reply-quote')).toBeTruthy();
+  expect(document.querySelector('.group-transcript .chat-reply-quote')).toBeTruthy();
 });
 
 it('sends quoted reply IDs and preserves failed-send errors through background refresh', async () => {
@@ -124,7 +137,7 @@ it('merges cursor pages once, retains them on SSE refresh and offers Jump to lat
   });
   render(<GroupChannelsPage channelId="one" agents={[]} />);
   await screen.findByText('Latest message');
-  const messages = document.querySelector('.group-messages')!;
+  const messages = document.querySelector('.chat-messages')!;
   Object.defineProperties(messages, {
     scrollHeight: { configurable: true, value: 1000 },
     clientHeight: { configurable: true, value: 200 },
@@ -188,6 +201,9 @@ it('projects live answers, private activity metadata, terminal diagnostics, deci
   expect(screen.getAllByText('Read file').length).toBeGreaterThan(0);
   expect(screen.queryByText('PRIVATE ROW')).toBeNull();
   expect(screen.getByText('Decision: blocked')).toBeTruthy();
+  expect(screen.queryByLabelText('Delivery intent')).toBeNull();
+  expect(screen.getByRole('button', { name: 'Send message' })).toBeTruthy();
+  expect(document.querySelector('.chat-view .chat-transcript .chat-messages')).toBeTruthy();
   expect(screen.getByRole('button', { name: 'Stop alpha' })).toBeTruthy();
   expect(screen.queryByRole('button', { name: 'Stop beta' })).toBeNull();
   expect(document.querySelector('.model-error-card')).toBeTruthy();

@@ -1,7 +1,8 @@
 import { modelSelectionWriteVersion } from './useModelSelectionWriter';
-import { chatAgents } from './agentCatalog';
+import { chatAgents, operationalAgents, supportsAgentMinions } from './agentCatalog';
+import { modsChangedEvent } from './modPanels';
 import { minionOutcome } from './minionOutcome';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   api,
   type AgentActivity,
@@ -14,6 +15,7 @@ import { usePolling, type IsPollingCancelled } from './usePolling';
 import { childStreamId } from './useRuntimeSelection';
 
 type RuntimeAgentHydrationOptions = {
+  activeOwners?: ReadonlySet<string>;
   selectedAgentId: string;
   selectedStreamId: string;
   setSelectedAgentId: (agentId: string) => void;
@@ -51,7 +53,6 @@ export type RuntimeRegistryState = 'loading' | 'ready' | 'empty' | 'unavailable'
 
 const avatarFor = (agent: RuntimeAgent) =>
   agent.avatar || agent.name.slice(0, 1).toUpperCase() || 'A';
-const workspacePathFor = (agentId: string) => `/workspace/${agentId}`;
 const modelFields = (agent: Agent) => ({
   provider: agent.provider,
   modelConnectionId: agent.modelConnectionId,
@@ -80,8 +81,6 @@ const asAgent = (entry: AgentOverviewEntry): Agent => ({
   effort: entry.selection?.reasoningEffort ?? 'medium',
   thinkingMode: entry.selection?.thinkingMode ?? null,
   temperature: entry.selection?.temperature ?? 0.2,
-  workspace: entry.agent.modAgent ? '' : workspacePathFor(entry.agent.id),
-  files: [],
   subagents: [],
   executionEnvironment: entry.agent.executionEnvironment ?? null,
   executionTargets: entry.agent.executionTargets,
@@ -154,7 +153,7 @@ async function loadLegacyOverview(
           contexts: {},
         };
       const [statusResult, contextResult, selection] = await Promise.all([
-        (agent.modAgent
+        (!supportsAgentMinions(agent)
           ? Promise.resolve({ agents: [] as AgentStatus[] })
           : api<AgentOverviewEntry['status']>(
               `/api/agent-status?sessionId=${encodeURIComponent(sessionId)}&agentId=${encodeURIComponent(agent.id)}`,
@@ -202,6 +201,7 @@ async function loadLegacyOverview(
 }
 
 export function useRuntimeAgents({
+  activeOwners,
   selectedAgentId,
   selectedStreamId,
   setSelectedAgentId,
@@ -216,6 +216,8 @@ export function useRuntimeAgents({
   const [registryError, setRegistryError] = useState('');
   const [registryStale, setRegistryStale] = useState(false);
   const refreshSequence = useRef(0);
+  const activeOwnersRef = useRef(activeOwners);
+  activeOwnersRef.current = activeOwners;
   const agentsRef = useRef(agents);
   agentsRef.current = agents;
   const selectedAgentIdRef = useRef(selectedAgentId);
@@ -283,18 +285,21 @@ export function useRuntimeAgents({
           if (anchorChangedInFlight)
             return {
               ...(oldAgent ?? asAgent(entry)),
+              modAgent: entry.agent.modAgent,
               activity: overviewActivity(entry, 'unknown'),
               workingSessionIds: entry.error ? undefined : entry.status.workingSessionIds,
               context: null,
               contextDetails: undefined,
               minionScope: 'session',
               minionCoverage: oldAgent ? 'stale' : 'unavailable',
-              subagents: oldAgent?.subagents.map((child) => ({ ...child, retained: true })) ?? [],
+              subagents: supportsAgentMinions(entry.agent)
+                ? (oldAgent?.subagents.map((child) => ({ ...child, retained: true })) ?? [])
+                : [],
             };
           const agent = asAgent(entry);
           const parentContext = entry.contexts[entry.sessionId] ?? {};
           // Mod identities have no engineering workspace/profile/provider defaults.
-          if (entry.agent.modAgent)
+          if (!supportsAgentMinions(entry.agent))
             return {
               ...agent,
               context: contextPercent(parentContext),
@@ -395,7 +400,9 @@ export function useRuntimeAgents({
         reportError(`Could not load agents: ${loadError.message}`);
         return;
       }
-      const enabled = chatAgents(hydrated);
+      const enabled = chatAgents(
+        activeOwnersRef.current ? operationalAgents(hydrated, activeOwnersRef.current) : hydrated,
+      );
       const fallbackAgentId = enabled[0]?.id ?? '';
       const latestSelectedAgentId = selectedAgentIdRef.current;
       const nextAgentId = enabled.some((agent) => agent.id === latestSelectedAgentId)
@@ -409,7 +416,9 @@ export function useRuntimeAgents({
         const retained = agentsRef.current
           .find((old) => old.id === agent.id)
           ?.subagents.find((child) => child.id === selectedStreamIdRef.current);
-        return retained && !agent.subagents.some((child) => child.id === retained.id)
+        return supportsAgentMinions(agent) &&
+          retained &&
+          !agent.subagents.some((child) => child.id === retained.id)
           ? { ...agent, subagents: [...agent.subagents, { ...retained, retained: true }] }
           : agent;
       });
@@ -466,5 +475,40 @@ export function useRuntimeAgents({
     targetKey,
   );
 
-  return { agents, setAgents, refreshAgents, registryState, registryError, registryStale };
+  const refreshAgentsRef = useRef(refreshAgents);
+  refreshAgentsRef.current = refreshAgents;
+  useEffect(() => {
+    let request: AbortController | undefined;
+    const refresh = () => {
+      request?.abort();
+      const current = (request = new AbortController());
+      void refreshAgentsRef.current(() => current.signal.aborted, current.signal);
+    };
+    window.addEventListener(modsChangedEvent, refresh);
+    return () => {
+      request?.abort();
+      window.removeEventListener(modsChangedEvent, refresh);
+    };
+  }, []);
+
+  const visibleAgents = activeOwners ? operationalAgents(agents, activeOwners) : agents;
+  const selectedOwner = agents.find((agent) => agent.id === selectedAgentId)?.modAgent?.ownerModId;
+  const selectedOwnerUnavailable = Boolean(
+    selectedOwner && activeOwners && !activeOwners.has(selectedOwner),
+  );
+  const fallbackId = selectedOwnerUnavailable ? (chatAgents(visibleAgents)[0]?.id ?? '') : '';
+  useLayoutEffect(() => {
+    if (selectedOwnerUnavailable) {
+      setSelectedAgentId(fallbackId);
+      setSelectedStreamId(fallbackId);
+    }
+  }, [selectedOwnerUnavailable, fallbackId, setSelectedAgentId, setSelectedStreamId]);
+  return {
+    agents: visibleAgents,
+    setAgents,
+    refreshAgents,
+    registryState,
+    registryError,
+    registryStale,
+  };
 }

@@ -6,7 +6,12 @@ import './settingsWorkspace.css';
 import './normalizedWorkspace.css';
 import './personalizationWorkspace.css';
 import './settingsSizing.css';
-import { agentRailMembers, enabledAgents, settingsAgents } from '../../app/agentCatalog';
+import {
+  agentRailMembers,
+  enabledAgents,
+  operationalAgents,
+  settingsAgents,
+} from '../../app/agentCatalog';
 import { useUnsavedNavigation } from '../../app/UnsavedChanges';
 import { OpenTelemetrySettings } from './OpenTelemetrySettings';
 import { BrowserTabSettings } from './BrowserTabSettings';
@@ -24,10 +29,11 @@ import { AgentToolbar } from './AgentToolbar';
 import { ModelConnections } from './ModelConnections';
 import { OperatorTimezone } from './OperatorTimezone';
 import { OperatorProfile } from './OperatorProfile';
+import { AgentSchedules } from './AgentSchedules';
 import { AgentSettings } from './AgentSettings';
 import { AgentMcpTools } from './AgentMcpTools';
 import { ExportSettings } from './ExportSettings';
-import { SettingSection } from './SettingsPrimitives';
+import { Field, SettingSection } from './SettingsPrimitives';
 import { McpConnections } from './McpConnections';
 import { McpAppsSettings } from './McpAppsSettings';
 import { ApiTokensSettings } from './ApiTokensSettings';
@@ -48,6 +54,7 @@ import { SystemStatsRail } from './SystemStatsRail';
 import { ModSettingsHost } from './ModSettingsHost';
 import { ModsSettings } from './ModsSettings';
 import { AgentSidebarSettings } from './AgentSidebarSettings';
+import { AccountRailSettings } from './AccountRailSettings';
 import { SkillsSettings } from './SkillsSettings';
 
 const settingsUtilityPanelStorageKey = 'hc.settingsUtilityPanelOpen';
@@ -67,6 +74,7 @@ export function Settings({
   onFirstRunComplete,
   onOpenChat,
   availablePanels,
+  activeModOwners,
   leftTopPanel,
   setLeftTopPanel,
   leftBottomPanel,
@@ -104,6 +112,7 @@ export function Settings({
   onFirstRunComplete: () => void;
   onOpenChat?: (sessionId: string, agentId: string, groupName?: string) => void;
   availablePanels?: readonly PanelDefinition[];
+  activeModOwners?: ReadonlySet<string>;
   leftTopPanel: PanelId;
   setLeftTopPanel: (id: PanelId) => void;
   leftBottomPanel: PanelId;
@@ -136,7 +145,7 @@ export function Settings({
   const [settingsAgentId, setSettingsAgentId] = useState(selected.id);
   const [agentGlobal, setAgentGlobal] = useState(false);
   const [globalSection, setGlobalSection] = useState<
-    'global-documents' | 'execution-boundaries' | 'minions'
+    'crons' | 'global-documents' | 'execution-boundaries' | 'minions'
   >('global-documents');
   const [agentSection, setAgentSection] = useState<
     | 'minions'
@@ -151,6 +160,7 @@ export function Settings({
   const [generalSection, setGeneralSection] = useState<
     'personalization' | 'trace-retention' | 'brain-memory' | 'export' | 'rail-panels'
   >('personalization');
+  const [railOptions, setRailOptions] = useState<'agents' | 'accounts'>('agents');
   const [connectionSection, setConnectionSection] = useState<
     | 'opentelemetry'
     | 'authentication'
@@ -170,7 +180,8 @@ export function Settings({
   ]);
   const agentPanelGroups = [...activePanels].flatMap((id) => {
     const ownerModId = typeof id === 'string' ? ownerPanelModId(id) : null;
-    if (id !== 'agents' && !ownerModId) return [];
+    if (id !== 'agents' && (!ownerModId || !availablePanels?.some((panel) => panel.id === id)))
+      return [];
     return [
       {
         id,
@@ -185,7 +196,10 @@ export function Settings({
   const [modNavigationColumn, setModNavigationColumn] = useState<HTMLElement | null>(null);
   const [modSelectorColumn, setModSelectorColumn] = useState<HTMLElement | null>(null);
   const [hasModSelector, setHasModSelector] = useState(false);
-  const [targetContributions, setTargetContributions] = useState<ModContribution[]>([]);
+  const [discoveredContributions, setTargetContributions] = useState<ModContribution[]>([]);
+  const targetContributions = activeModOwners
+    ? discoveredContributions.filter(({ modId }) => activeModOwners.has(modId))
+    : discoveredContributions;
   const setupFinished = useRef(false);
   const [setupStatus, setSetupStatus] = useState<SetupStatus | null>(null);
   const [overflowColumn, setOverflowColumn] = useState<HTMLElement | null>(null);
@@ -271,7 +285,6 @@ export function Settings({
   const workspaceLayout = (() => {
     if (tab === 'general') {
       if (generalSection === 'trace-retention') return 'single';
-      if (generalSection === 'rail-panels' && !hasAgentsPanel) return 'single';
     }
     if (tab === 'connections') {
       if (['authentication', 'model-providers', 'mcp-apps'].includes(connectionSection))
@@ -284,7 +297,8 @@ export function Settings({
     if (tab === 'skills') return skillsSection === 'installed' ? 'inventory' : 'single';
     if (tab === 'mods') return modsSection === 'automatic-checks' ? 'single' : 'inventory';
     if (tab === 'agents') {
-      if (agentGlobal && globalSection === 'execution-boundaries') return 'inventory';
+      if (agentGlobal && (globalSection === 'execution-boundaries' || globalSection === 'crons'))
+        return 'inventory';
       if (!agentGlobal && (agents.length === 0 || agentSection === 'skills')) return 'single';
       if (
         (agentGlobal && globalSection === 'global-documents') ||
@@ -301,19 +315,21 @@ export function Settings({
       ? tab === 'agents' && !agentGlobal && agentSection === 'mcp-tools'
         ? 'tools'
         : 'documents'
-      : tab === 'general' && generalSection === 'rail-panels' && hasAgentsPanel
+      : tab === 'general' && generalSection === 'rail-panels'
         ? 'rails'
         : null;
   const schedulingFamily =
-    tab === 'agents' && !agentGlobal && agents.length > 0
-      ? (
-          {
-            'cron-jobs': 'cron',
-            'workflow-events': 'workflow',
-            dreams: 'dreams',
-          } as Partial<Record<typeof agentSection, string>>
-        )[agentSection]
-      : undefined;
+    tab === 'agents' && agentGlobal && globalSection === 'crons'
+      ? 'cron'
+      : tab === 'agents' && !agentGlobal && agents.length > 0
+        ? (
+            {
+              'cron-jobs': 'cron',
+              'workflow-events': 'workflow',
+              dreams: 'dreams',
+            } as Partial<Record<typeof agentSection, string>>
+          )[agentSection]
+        : undefined;
   const composition = selectedContribution
     ? 'extension'
     : workspaceLayout === 'split'
@@ -333,13 +349,28 @@ export function Settings({
           <CuratorSettings savedProviders={selectableProviders} />
         </div>
       )}
-      {tab === 'general' && generalSection === 'rail-panels' && hasAgentsPanel && (
+      {tab === 'general' && generalSection === 'rail-panels' && (
         <div className="settings-overflow-content">
-          <AgentSidebarSettings
-            groups={agentPanelGroups}
-            preferences={agentRailPreferences}
-            setPreferences={setAgentRailPreferences}
-          />
+          <Field label="Panel options">
+            <select
+              value={railOptions}
+              onChange={(event) =>
+                setRailOptions(event.target.value === 'accounts' ? 'accounts' : 'agents')
+              }
+            >
+              <option value="agents">Agents</option>
+              <option value="accounts">Accounts</option>
+            </select>
+          </Field>
+          {railOptions === 'accounts' ? (
+            <AccountRailSettings providers={savedProviders} />
+          ) : hasAgentsPanel ? (
+            <AgentSidebarSettings
+              groups={agentPanelGroups}
+              preferences={agentRailPreferences}
+              setPreferences={setAgentRailPreferences}
+            />
+          ) : null}
         </div>
       )}
       {tab === 'general' && generalSection === 'personalization' && (
@@ -523,6 +554,7 @@ export function Settings({
               {(
                 [
                   ['global-documents', 'Global documents'],
+                  ['crons', 'Crons'],
                   ['execution-boundaries', 'Execution boundaries'],
                   ['minions', 'Minions'],
                 ] as const
@@ -725,7 +757,16 @@ export function Settings({
 
             {tab === 'agents' &&
               (agentGlobal ? (
-                globalSection === 'minions' ? (
+                globalSection === 'crons' ? (
+                  <AgentSchedules
+                    agentId={null}
+                    targets={enabledAgents(
+                      operationalAgents(catalog, activeModOwners ?? new Set()),
+                    )}
+                    savedProviders={selectableProviders}
+                    overflowTarget={overflowColumn}
+                  />
+                ) : globalSection === 'minions' ? (
                   <MinionSettings key="global-minions" overflowTarget={overflowColumn} />
                 ) : globalSection === 'global-documents' ? (
                   <GlobalProfileDocuments overflowTarget={overflowColumn} />

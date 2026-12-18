@@ -136,7 +136,7 @@ const group = (id: string, before = false) => ({
   name: roomNames[id],
   participantAgentIds: members[id],
   turns: config.has('empty') ? [] : before ? makeTurns(16, 0) : makeTurns(20, 16),
-  olderCursor: before ? null : 'older-fixture',
+  olderCursor: before || config.has('empty') ? null : 'older-fixture',
   runs: persistentFixture && id === 'room-a' ? [groupRun] : [],
 });
 const evidence: Array<{ path: string; method: string; body: any }> = [];
@@ -263,7 +263,6 @@ window.fetch = async (input, init) => {
       members[id] = [...new Set([...members[id], ...body.participantAgentIds])];
     return json({ ok: true, channel: group(id, url.searchParams.has('before')) });
   }
-  if (path === '/api/workspace/files') return json({ files: [], complete: true, nextCursor: null });
   if (path === '/api/mods' || path === '/api/mod-panels') return json({ mods: [], panels: [] });
   if (path === '/api/settings/ui-preferences') return json({ preferences: {} });
   return json({});

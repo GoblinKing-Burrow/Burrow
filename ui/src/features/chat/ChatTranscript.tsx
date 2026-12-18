@@ -13,7 +13,7 @@ import { PersistentRunActivity } from './PersistentRunActivity';
 import type { PersistentActivity } from './persistentRun';
 import type { ChatLiveStage } from './chatLiveStage';
 import { memo } from 'react';
-import { useTranscriptScroll } from './useTranscriptScroll';
+
 import {
   textFromChatValue,
   type ChatReplyReference,
@@ -48,6 +48,7 @@ type ChatTranscriptProps = {
   parent: ChatParticipant;
   agents?: Agent[];
   parentSessionName?: string;
+  parentSessionId?: string;
   operator: OperatorProfile;
   isNewSession: boolean;
   turns: SessionTurn[];
@@ -85,6 +86,7 @@ export const ChatTranscript = memo(function ChatTranscript({
   parent,
   agents = [],
   parentSessionName,
+  parentSessionId,
   operator,
   isNewSession,
   turns,
@@ -234,18 +236,7 @@ export const ChatTranscript = memo(function ChatTranscript({
         originRunId === activeRunId
       ),
   );
-  // An externally started task run can reach this destination session before
-  // its first durable turn. Keep the live run visible instead of replacing it
-  // with the empty-session watermark.
-  const isEmptySession =
-    !isLoading &&
-    !isSending &&
-    !runtimeUserMessage &&
-    !a2aActivities.length &&
-    !visibleRuntimeChildActivities.length &&
-    !visibleBackgroundActivities.length &&
-    (isNewSession || !messages.length);
-  const scroll = useTranscriptScroll({
+  const scroll = {
     isLoading,
     isNewSession,
     messageCount: messages.length,
@@ -257,7 +248,7 @@ export const ChatTranscript = memo(function ChatTranscript({
     chatInputs,
     error,
     onLoadOlder,
-  });
+  };
   // Bridge the stream, local final and saved row only for unambiguous runs.
   const userCounts = new Map<string, number>();
   for (const turn of messages)
@@ -275,11 +266,9 @@ export const ChatTranscript = memo(function ChatTranscript({
   const legacyMessageOccurrences = new Map<string, number>();
   return (
     <TranscriptSurface
-      mode="direct"
       onReply={onReply}
       scroll={scroll}
       busy={isLoading || isSending}
-      empty={isEmptySession}
       hasOlder={Boolean(hasOlder && onLoadOlder)}
       isLoadingOlder={isLoadingOlder}
       beforeRows={
@@ -288,7 +277,7 @@ export const ChatTranscript = memo(function ChatTranscript({
             <div className="stream-banner">
               <span>Minion stream</span>
               <strong>{selected.name}</strong>
-              <small>
+              <small title={parentSessionId}>
                 Workspace remains attached to {parent.name}
                 {parentSessionName && <> · {parentSessionName}</>}
               </small>
@@ -439,7 +428,12 @@ export const ChatTranscript = memo(function ChatTranscript({
             },
           };
         }),
-        {
+        Boolean(
+          a2aActivities.length ||
+            visibleRuntimeChildActivities.length ||
+            visibleBackgroundActivities.length ||
+            (!showLiveAssistantTurn && persistentActivity),
+        ) && {
           key: 'activities',
           content: (
             <>

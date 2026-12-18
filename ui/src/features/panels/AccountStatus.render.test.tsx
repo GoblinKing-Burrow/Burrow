@@ -1,7 +1,12 @@
 import { ConfirmProvider } from '../../app/ConfirmDialog';
 import { render, screen, cleanup, waitFor } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
-import { AccountStatus, accountUsageStatus, type AccountUsageCard } from './AccountStatus';
+import {
+  AccountStatus,
+  AccountStatusV2,
+  accountUsageStatus,
+  type AccountUsageCard,
+} from './AccountStatus';
 import { api } from '../../app/api';
 import type { SavedProvider } from '../../app/types';
 vi.mock('../../app/api', async (original) => ({
@@ -40,7 +45,7 @@ it.each([false, true])('FE010 rendered Anthropic API-key vs OAuth configured=%s'
   }
 });
 
-it('retains draggable cards without visible reorder controls', async () => {
+it('renders cards without drag handles or reorder controls', async () => {
   vi.mocked(api).mockResolvedValue({ usage: { windows: [] } });
   const providers: SavedProvider[] = ['First', 'Second'].map((name) => ({
     id: name,
@@ -59,7 +64,7 @@ it('retains draggable cards without visible reorder controls', async () => {
   );
   await waitFor(() => expect(screen.getAllByText('Unknown')).toHaveLength(2));
   expect(screen.queryByRole('button', { name: /^Move / })).toBeNull();
-  expect(container.querySelectorAll('[draggable="true"]')).toHaveLength(2);
+  expect(container.querySelectorAll('article.account-card:not([draggable])')).toHaveLength(2);
 });
 
 it('shows a completed account without waiting for a slow peer and retains usage on remount', async () => {
@@ -170,4 +175,38 @@ it('keeps only the Anthropic subtitle while retaining OpenAI reset controls', as
   expect(container.querySelector('.account-top small')?.textContent).toBe('Anthropic');
   expect(screen.getAllByRole('button', { name: 'Use reset' })).toHaveLength(2);
   expect(container.querySelectorAll('.account-stack > .account-card')).toHaveLength(2);
+});
+
+it('groups V2 accounts without cards and keeps reset controls with their accounts', async () => {
+  vi.mocked(api).mockResolvedValue({ ok: true, usage: { windows: [] } });
+  const providers: SavedProvider[] = [
+    'anthropic-messages',
+    'openai-responses',
+    'anthropic-messages',
+    'antigravity',
+  ].map((apiType, i) => ({
+    id: `v2-${i}`,
+    provider: `Test ${i}`,
+    apiType: apiType as SavedProvider['apiType'],
+    url: 'https://example.invalid',
+    apiKey: '',
+    models: [],
+    oauthConfigured: true,
+  }));
+  const { container } = render(
+    <ConfirmProvider>
+      <AccountStatusV2 providers={providers} />
+    </ConfirmProvider>,
+  );
+  await waitFor(() => expect(screen.getAllByText('No usage windows reported.')).toHaveLength(5));
+  expect(container.querySelector('.account-card')).toBeNull();
+  expect(screen.getAllByRole('heading').map((h) => h.textContent)).toEqual([
+    'OpenAI',
+    'Anthropic',
+    'Antigravity',
+  ]);
+  expect(screen.getByRole('region', { name: 'Anthropic' }).querySelectorAll('button')).toHaveLength(
+    2,
+  );
+  expect(screen.getByRole('region', { name: 'OpenAI' }).querySelectorAll('button')).toHaveLength(1);
 });
