@@ -36,6 +36,7 @@ import { ExportSettings } from './ExportSettings';
 import { Field, SettingSection } from './SettingsPrimitives';
 import { McpConnections } from './McpConnections';
 import { McpAppsSettings } from './McpAppsSettings';
+import { ReportingSettings } from './ReportingSettings';
 import { ApiTokensSettings } from './ApiTokensSettings';
 import { AuthenticationSettings } from './AuthenticationSettings';
 import { BrainEmbeddingSettings } from './BrainEmbeddingSettings';
@@ -162,6 +163,7 @@ export function Settings({
   >('personalization');
   const [railOptions, setRailOptions] = useState<'agents' | 'accounts'>('agents');
   const [connectionSection, setConnectionSection] = useState<
+    | 'sql-reporting'
     | 'opentelemetry'
     | 'authentication'
     | 'model-providers'
@@ -287,7 +289,11 @@ export function Settings({
       if (generalSection === 'trace-retention') return 'single';
     }
     if (tab === 'connections') {
-      if (['authentication', 'model-providers', 'mcp-apps'].includes(connectionSection))
+      if (
+        ['sql-reporting', 'authentication', 'model-providers', 'mcp-apps'].includes(
+          connectionSection,
+        )
+      )
         return 'single';
       if (
         ['mcp-servers', 'api-tokens', 'load-balancing', 'opentelemetry'].includes(connectionSection)
@@ -613,6 +619,7 @@ export function Settings({
                 [
                   ['authentication', 'Authentication'],
                   ['opentelemetry', 'OpenTelemetry'],
+                  ['sql-reporting', 'SQL Reporting'],
                   ['model-providers', 'Models'],
                   ['load-balancing', 'Load Balancing'],
                   ['mcp-servers', 'MCP servers'],
@@ -694,6 +701,9 @@ export function Settings({
             key="configuration"
             className="settings-blank-column settings-prototype-configuration"
           >
+            {tab === 'connections' && connectionSection === 'sql-reporting' && (
+              <ReportingSettings />
+            )}
             {tab === 'connections' && connectionSection === 'opentelemetry' && (
               <OpenTelemetrySettings overflowTarget={overflowColumn} />
             )}
