@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { agentHistoryRoute } from "./ui/agent-history-routes.mjs";
 import { createConversationSettingsRoutes } from './ui/conversation-settings-routes.mjs';
 import { effectiveAgentModelSelection } from '../src/agent-model-selection.mjs';
 import { commandText, contextMeterLines } from '../src/chat-command-presentation.mjs';
@@ -45,6 +46,7 @@ import { createModMinionDispatcher } from '../src/mod-minions.mjs';
 import { createModMinionBridgeRuntime } from '../src/mod-minion-bridge-runtime.mjs';
 import { createModTextGenerator } from '../src/mod-capabilities.mjs';
 import { migrateLegacyExecutionProviderApproval } from '../src/execution-provider-approval.mjs';
+import { authorizedChangeActor, withChangeActor } from '../src/change-actor.mjs';
 import { createCoreApiDispatcher, coreApiCaller } from '../src/core-api-dispatch.mjs';
 import { createModAuthority, createModAuthorityRoute } from '../src/mod-authority.mjs';
 import { createProviderUsageService } from '../src/provider-usage-service.mjs';
@@ -293,7 +295,7 @@ const {
   submitClaudeCodeLoginApi, cancelClaudeCodeLoginApi, importClaudeCodeLoginApi,
   startOpenAiOAuthLoginApi, openAiOAuthLoginStatus, submitOpenAiOAuthLoginApi,
   cancelOpenAiOAuthLoginApi, claudeCliCredentialStatus, importClaudeCliCredential,
-  agentModelSelection, saveAgentModelSelection, agentMinionModelSelection,
+  agentModelSelection, saveAgentModelSelection, resetAgentModelSelection, agentMinionModelSelection,
   saveAgentMinionModelSelection, agentMinionSettings, saveAgentMinionSettings, globalMinionSettings, saveGlobalMinionSettings, minionProfiles, createMinionProfile, updateMinionProfile,
   chatIdentities, saveChatIdentity, discoverModelConnection, saveModelConnection,
   resolveModelConnectionChatBody,
@@ -573,7 +575,8 @@ async function archiveSummaryModelConfig(agentId) {
   if (!selection?.connectionId || !selection?.model) return null;
   return resolveModelConfig({ stores: postgresApplication.stores, agentId: null, modelConnectionId: selection.connectionId, model: selection.model, reasoningEffort: selection.reasoningEffort || 'off', temperature: selection.temperature ?? 0 });
 }
-async function archiveSummaryForSession({ agentId, rootDir, sessionId } = {}) {
+async function archiveSummaryForSession({ agentId, rootDir, sessionId, expectedSessionUuid } = {}) {
+  if (!expectedSessionUuid) return null;
   const modelConfig = await archiveSummaryModelConfig(agentId);
   if (!modelConfig) return null;
   const store = postgresApplication.stores.conversations;
@@ -583,7 +586,7 @@ async function archiveSummaryForSession({ agentId, rootDir, sessionId } = {}) {
   const metadata = await store.getMetadata({agentId,sessionId});
   const summary = await generateArchiveSummary({ modelConfig, title: metadata?.archiveTitle || sessionId, turns });
   if (!summary) return null;
-  return store.patchMetadata({agentId,sessionId,metadata:{archiveSummary:summary,archiveSummaryStatus:'ready',archiveSummarizedAt:new Date().toISOString()}});
+  return store.patchMetadata({agentId,sessionId,expectedSessionUuid,metadata:{archiveSummary:summary,archiveSummaryStatus:'ready',archiveSummarizedAt:new Date().toISOString()}});
 }
 
 async function archiveSummaryForReset({ agentId, rootDir, sessionId, archiveId = null, archivedPath = null } = {}) {
@@ -846,8 +849,9 @@ async function authorizeRequest(req, res, url) {
   const runtime = await runtimeConfig();
   const auth = runtime.ui || {};
   const mode = auth.authMode || 'none';
-  const picker = url.pathname === '/api/mod-management/secret-reference-pages';
-  if (picker && mode === 'none') req.referenceScope = [mode];
+  const scopedRequest = url.pathname === '/api/mod-management/secret-reference-pages'
+    || url.pathname === '/api/mod-management/operations' || url.pathname.startsWith('/api/mod-management/operations/');
+  if (scopedRequest && mode === 'none') req.referenceScope = [mode];
   if (mode === 'none') { req.burrowVerifiedAuth = Object.freeze({ enabled: false, authenticated: false }); return true; }
   if (mode === 'trusted-proxy') {
     const address = remoteAddress(req);
@@ -864,7 +868,7 @@ async function authorizeRequest(req, res, url) {
       return false;
     }
     req.burrowOperatorId = user;
-    if (picker) req.referenceScope = [mode, user];
+    if (scopedRequest) req.referenceScope = [mode, user];
     req.burrowVerifiedAuth = Object.freeze({ enabled: true, authenticated: true });
     return true;
   }
@@ -878,7 +882,7 @@ async function authorizeRequest(req, res, url) {
     if (session) {
       setBasicSessionCookie(res, auth);
       req.burrowOperatorId = auth.basic.username;
-      if (picker) req.referenceScope = [mode, auth.basic.username];
+      if (scopedRequest) req.referenceScope = [mode, auth.basic.username];
       req.burrowVerifiedAuth = Object.freeze({ enabled: true, authenticated: true });
       return true;
     }
@@ -898,7 +902,7 @@ async function authorizeRequest(req, res, url) {
     }
     setBasicSessionCookie(res, auth);
     req.burrowOperatorId = auth.basic.username;
-    if (picker) req.referenceScope = [mode, auth.basic.username];
+    if (scopedRequest) req.referenceScope = [mode, auth.basic.username];
     loginObservation?.('success');
     req.burrowVerifiedAuth = Object.freeze({ enabled: true, authenticated: true });
     return true;
@@ -923,7 +927,7 @@ async function authorizeRequest(req, res, url) {
       req.operationalFailureLogged = true;
       await logAuthFailure(serverLogger, { req, diagnostics });
     }
-    if (picker && session) req.referenceScope = [mode, auth.oidc.issuer, session.subject, session.authorizationRevision];
+    if (scopedRequest && session) req.referenceScope = [mode, auth.oidc.issuer, session.subject, session.authorizationRevision];
     if (session) { req.burrowOperatorId = session.subject; req.burrowVerifiedAuth = Object.freeze({ enabled: true, authenticated: true }); return true; }
     if (req.method === 'GET' && !url.pathname.startsWith('/api/')) {
       res.writeHead(302, { location: `/auth/oidc/login?returnTo=${encodeURIComponent(url.pathname + url.search)}` });
@@ -1648,7 +1652,7 @@ const skillApi = {
 };
 import { createSqlReportingRoutes } from './ui/sql-reporting-routes.mjs';
 const sqlReportingRoute = createSqlReportingRoutes({ pool: postgresApplication.pool, runtimeRoot, readJsonBody, sendJson });
-const settingsRoute = createSettingsRoutes({ antigravityOAuth: createAntigravityOAuth({ dataRoot: runtimeRoot, credentialStore: modelsStore() }), globalProfileDocuments, timezoneSettings: async () => ({ ok: true, timezone: await operatorTimezone(postgresApplication.stores.metadata) }), saveTimezoneSettings: (body) => saveOperatorTimezone(postgresApplication.stores.metadata, body), ...skillApi, readJsonBody, sendJson, modelConnections, claudeCliCredentialStatus, importClaudeCliCredential, startOpenAiOAuthLoginApi, openAiOAuthLoginStatus, submitOpenAiOAuthLoginApi, cancelOpenAiOAuthLoginApi, startClaudeCodeLoginApi, claudeCodeLoginStatus, submitClaudeCodeLoginApi, cancelClaudeCodeLoginApi, importClaudeCodeLoginApi, mcpConnections, discoverMcpConnection, diagnoseMcpConnection, saveMcpConnection, removeMcpConnection, agentMcpTools, saveAgentMcpTools, agentModelSelection, saveAgentModelSelection, agentMinionModelSelection, saveAgentMinionModelSelection, agentMinionSettings, saveAgentMinionSettings, globalMinionSettings, saveGlobalMinionSettings, minionProfiles, createMinionProfile, updateMinionProfile, archiveSummaryModelSelection: async (agentId) => ({ ok: true, selection: await archiveSummarySelection((await resolveAgentRuntime(agentId)).agentId) }), saveArchiveSummaryModelSelection, discoverModelConnection, saveModelConnection, removeModelConnection: async (id) => await modelsStore().remove(id), completeSetupOperation: async body => { try { return await completeSetupOperation({ pool: postgresApplication.pool, encryptionKey: modelsStore().key, body }); } catch (error) { return { ok: false, status: error.message === 'setup_operation_conflict' || error.message === 'agent_id_exists' ? 409 : 400, error: error.message }; } }, setupStatus: async () => postgresApplication.stores.setupState.readStatus(), completeSetup: async () => postgresApplication.stores.setupState.completeSetup() });
+const settingsRoute = createSettingsRoutes({ antigravityOAuth: createAntigravityOAuth({ dataRoot: runtimeRoot, credentialStore: modelsStore() }), globalProfileDocuments, timezoneSettings: async () => ({ ok: true, timezone: await operatorTimezone(postgresApplication.stores.metadata) }), saveTimezoneSettings: (body) => saveOperatorTimezone(postgresApplication.stores.metadata, body), ...skillApi, readJsonBody, sendJson, modelConnections, claudeCliCredentialStatus, importClaudeCliCredential, startOpenAiOAuthLoginApi, openAiOAuthLoginStatus, submitOpenAiOAuthLoginApi, cancelOpenAiOAuthLoginApi, startClaudeCodeLoginApi, claudeCodeLoginStatus, submitClaudeCodeLoginApi, cancelClaudeCodeLoginApi, importClaudeCodeLoginApi, mcpConnections, discoverMcpConnection, diagnoseMcpConnection, saveMcpConnection, removeMcpConnection, agentMcpTools, saveAgentMcpTools, agentModelSelection, saveAgentModelSelection, resetAgentModelSelection, agentMinionModelSelection, saveAgentMinionModelSelection, agentMinionSettings, saveAgentMinionSettings, globalMinionSettings, saveGlobalMinionSettings, minionProfiles, createMinionProfile, updateMinionProfile, archiveSummaryModelSelection: async (agentId) => ({ ok: true, selection: await archiveSummarySelection((await resolveAgentRuntime(agentId)).agentId) }), saveArchiveSummaryModelSelection, discoverModelConnection, saveModelConnection, removeModelConnection: async (id) => await modelsStore().remove(id), completeSetupOperation: async body => { try { return await completeSetupOperation({ pool: postgresApplication.pool, encryptionKey: modelsStore().key, body }); } catch (error) { return { ok: false, status: error.message === 'setup_operation_conflict' || error.message === 'agent_id_exists' ? 409 : 400, error: error.message }; } }, setupStatus: async () => postgresApplication.stores.setupState.readStatus(), completeSetup: async () => postgresApplication.stores.setupState.completeSetup() });
 const modReferenceImageRoute = createModReferenceImageContentRoute({ store: () => postgresApplication.stores.referenceImages, sendJson });
 const agentReferenceImageRoute = createAgentReferenceImageRoutes({ store: () => postgresApplication.stores.referenceImages, readJsonBody, sendJson });
 const operatorReferenceImageRoute = createOperatorReferenceImageRoutes({ store: () => postgresApplication.stores.referenceImages, readJsonBody, sendJson });
@@ -1673,7 +1677,7 @@ const operatorDecisionRoute = createOperatorDecisionRoutes({
   decisions: () => postgresApplication.stores.operatorDecisions,
   readJsonBody, sendJson, operatorIdentity: req => req.burrowOperatorId, decisionStreams,
 });
-const sessionRoute = createSessionRoutes({ resolveArchiveAgentRuntime: archiveAgentContext.resolveAgentRuntime, rootDir: projectRoot, readJsonBody, sendJson, resolveAgentRuntime, runtimeDataRoot, runtimeSessionRoot, runtimeConfig, activeConversationLimits, inspectSessionContext, inspectSessionContextStatus, activeChatRuns, searchSessionEvidence, searchBurrowSessionEvidence, agentsStore, agentRuntimeContext, archiveSessions, archiveCalendar, archiveSessionDetail, archiveRuns, archiveRunDetail, archiveDreams, archiveDreamDetail, archiveDreamGroups, archiveDreamGroupDetail, archiveWorkflowEvents, archiveWorkflowEventDetail, archiveContinuityCards, archiveContinuityCardDetail, listSessions, sessionDetail, sessionWriteHandoff, sessionContinuityScope, setSessionContinuityScope, clearSessionContinuityScope, sessionReadHandoff, sessionWriteHandoffCandidate, archiveSummaryForReset, archiveSummaryForSession, supersedeSessionRuns, beginSessionAdmissionsReset, finishSessionAdmissionsReset, latestAuthorityExplanationForSession, listAuthorityExplanationsForSession, conversationStore: postgresApplication.stores.conversations });
+const sessionRoute = createSessionRoutes({ resolveArchiveAgentRuntime: archiveAgentContext.resolveAgentRuntime, rootDir: projectRoot, readJsonBody, sendJson, resolveAgentRuntime, runtimeDataRoot, runtimeSessionRoot, runtimeConfig, activeConversationLimits, inspectSessionContext, inspectSessionContextStatus, activeChatRuns, searchSessionEvidence, searchBurrowSessionEvidence, agentsStore, agentRuntimeContext, archiveSessions, archiveCalendar, archiveSessionDetail, archiveRuns, archiveRunDetail, archiveDreams, archiveDreamDetail, archiveDreamGroups, archiveDreamGroupDetail, archiveWorkflowEvents, archiveWorkflowEventDetail, archiveContinuityCards, archiveContinuityCardDetail, listSessions, sessionDetail, sessionWriteHandoff, sessionContinuityScope, setSessionContinuityScope, clearSessionContinuityScope, sessionReadHandoff, sessionWriteHandoffCandidate, archiveSummaryForReset, archiveSummaryForSession, supersedeSessionRuns, clearDeletedHead: (agentId, sessionId) => sessionContinuityHeads.delete(sessionContinuityHeadKey(agentId, sessionId)), beginSessionAdmissionsReset, finishSessionAdmissionsReset, latestAuthorityExplanationForSession, listAuthorityExplanationsForSession, conversationStore: postgresApplication.stores.conversations });
 const brainRoute = createBrainRoutes({ store: postgresApplication.stores.brains, metadata: metadataStore(), embeddings: postgresApplication.stores.brainEmbeddings, readJsonBody, sendJson });
 const generalSettingsRoute = createGeneralSettingsRoutes({ readJsonBody, sendJson, chatIdentities, saveChatIdentity, curatorSettings, saveCuratorSettings, tiddleSettings: async (agentId) => tiddleStatus({ agentId, stores: postgresApplication.stores, }), tiddleCards: async (query) => listTiddleCards({ ...query, stores: postgresApplication.stores, }), tiddleHistory: async (query) => tiddleHistory({ ...query, stores: postgresApplication.stores, }), uiAuthSettings, saveUiAuthSettings, uiPreferences: () => uiPreferences({ metadata: metadataStore() }), saveUiPreferences: body => saveUiPreferences(body, { metadata: metadataStore() }), browserTabSettings: () => browserTabSettings({ metadata: metadataStore() }), saveBrowserTabSettings: body => saveBrowserTabSettings(body, { metadata: metadataStore() }), otelSettings: () => otelSettings({ store: postgresApplication.stores.opentelemetry, metadata: metadataStore(), runtimeStatus: otelRuntime.status }), saveOtelSettings: async body => { let result = await saveOtelSettings(body, { store: postgresApplication.stores.opentelemetry, metadata: metadataStore(), runtimeStatus: otelRuntime.status }); if (result.ok) { try { const config = await readOtelRuntimeConfig({ store: postgresApplication.stores.opentelemetry, metadata: metadataStore() }); await withProviderErrorScope(otelDiagnosticSecrets(config), async () => { await otelRuntime.apply(config); await applyOtelConfigurationToProviders(); }); } catch (error) { serverLogger.event('otel_configuration_apply_failed', { error }); return { ok: false, status: 500, error: 'opentelemetry_configuration_apply_failed', message: classifyModelFailure(error).message }; } result = await otelSettings({ store: postgresApplication.stores.opentelemetry, metadata: metadataStore(), runtimeStatus: otelRuntime.status }); } return result; }, executionBoundarySettings, saveExecutionBoundarySettings, retentionPolicySettings, saveRetentionPolicySettings, retentionCleanup });
 const observabilityRoute = createObservabilityRoutes({ providerPoolMetrics: () => postgresApplication.stores.models.providerPoolMetrics.summary(), readJsonBody, sendJson, validateBoundaryBody, runtimeStatus, runtimeMetrics, antigravityOauthUsage, anthropicOauthUsage, anthropicResetInventory, activateAnthropicFullReset, openaiOauthUsage, openaiResetCredits, consumeOpenaiResetCredit, currentActiveChatRunSummaries, selectedAgentRuntime, resolveAgentRuntime, listWorkspaceFiles, readWorkspaceFile, writeWorkspaceFile, listTraces, runtimeConfig, traceRootForRun, readProviderRequestHistory, resolveAgentContext, conversationStore: postgresApplication.stores.conversations, summarizeTrace, authorityExplanationFromTraceSummary, projectRoot });
@@ -1943,10 +1947,12 @@ async function handleRequest(req, res) {
     if (await completionEventRoute({ req, res, url, webhookOnly: true })) return;
     if (!internal && !(await authorizeRequest(req, res, url))) return;
     diagnosticsAuthorized = true;
+    const dispatch = async () => {
+      if (await agentHistoryRoute({req,res,url,internal,pool:postgresApplication.pool,sendJson,readJsonBody})) return;
     if (await mcpAppRoute({ req, res, url, authority, internal })) return;
     // Reset inventory/activation are Boss UI actions, never Core-agent or scoped-token actions.
     if (url.pathname.startsWith('/api/models/anthropic/reset-') && (internal || req.burrowApiToken)) return sendJson(res, 403, {ok:false,error:'boss_authorization_required'});
-    if (await completionEventRoute({ req, res, url })) return;
+    if (await completionEventRoute({ req, res, url, internal })) return;
     if (req.method === 'GET' && url.pathname === '/api/auth/validate') {
       const runtime = await runtimeConfig();
       const mode = runtime?.ui?.authMode || 'none';
@@ -2091,6 +2097,9 @@ async function handleRequest(req, res) {
     if (await archiveReadProcess.route({ req, res, url })) return;
     if (await conversationSettingsRoute({ req, res, url, internal })) return;
     if (await operatorDecisionRoute({ req, res, url, internal })) return;
+    if (req.method === 'DELETE' && url.pathname.startsWith('/api/sessions/') && (internal || req.burrowApiToken)) {
+      return sendJson(res, 403, { ok: false, error: 'boss_authorization_required' });
+    }
     if (await sessionRoute({ req, res, url })) return;
     if (await brainRoute({ req, res, url })) return;
     if (await generalSettingsRoute({ req, res, url })) return;
@@ -2098,7 +2107,7 @@ async function handleRequest(req, res) {
     if (await skillSourceRoute({ req, res, url })) return;
     if ((url.pathname === '/api/settings/model-connections/antigravity-oauth' || url.pathname.startsWith('/api/settings/model-connections/antigravity-oauth/')) && (internal || req.burrowApiToken)) return sendJson(res, 403, { ok: false, error: 'boss_authorization_required' });
     if (await sqlReportingRoute({ req, res, url, internal })) return;
-    if (await settingsRoute({ req, res, url })) return;
+    if (await settingsRoute({ req, res, url, internal })) return;
     if (req.method === 'GET' && url.pathname === '/api/memory/brain-promotion-candidates') return sendJson(res, 200, await brainPromotionCandidates(Object.fromEntries(url.searchParams)));
     if (req.method === 'PATCH' && url.pathname === '/api/memory/brain-promotion-candidates') return sendJson(res, 200, await updateBrainPromotionCandidate(await readJsonBody(req)));
     if (await scheduledChannelRoute({ req, res, url })) return;
@@ -2106,6 +2115,9 @@ async function handleRequest(req, res) {
     if (await workbenchRoute({ req, res, url })) return;
     if (await chatRoute({ req, res, url })) return;
     return sendJson(res, 404, { ok: false, error: 'not_found' });
+    };
+    if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) return await dispatch();
+    return await withChangeActor(authorizedChangeActor(req, internal), dispatch);
   } catch (error) {
     const status = Number(error?.statusCode) >= 400 && Number(error.statusCode) < 500 ? Number(error.statusCode) : 500;
     const failure = httpFailureResponse(error, { authorized: diagnosticsAuthorized });
@@ -2134,6 +2146,7 @@ const modDistributionProducer = closeOnlyProducer({ async close() {
   // Drain durable work while hosts and PostgreSQL remain alive. Host teardown
   // must not cancel a submitted operation, including manager self-updates.
   try {
+    await modManagementRoute.close();
     if (coreModManagement) {
       const ready = coreModManagement.ready.then(() => true, () => false);
       // Fence admissions immediately, but do not report the same already

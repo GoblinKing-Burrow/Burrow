@@ -406,6 +406,7 @@ export type ActiveSubagent = MinionAncestry & {
 };
 /** GitHub workflow completion provenance, shared by saved turns and live runs. */
 export type WorkflowCompletionEvent = {
+  sourceType?: 'github';
   id?: string;
   repository?: string;
   workflow?: string;
@@ -415,6 +416,16 @@ export type WorkflowCompletionEvent = {
   conclusion?: string | null;
   url?: string;
 };
+
+export type ArchiveWorkflowEvent =
+  | WorkflowCompletionEvent
+  | {
+      sourceType: 'webhook';
+      id: string;
+      sourceId: string;
+      sourceName: string;
+      name: string;
+    };
 
 export type PersistentRun = {
   startedAt: string;
@@ -445,7 +456,13 @@ export type ActiveChatRun = MinionAncestry & {
   }>;
   source?: string | null;
   completionEvent?: WorkflowCompletionEvent | null;
-  a2a?: { parentAgentId?: string; parentRunId?: string; messageMode?: string } | null;
+  a2a?: {
+    senderAgentId?: string;
+    inboundEntryId?: string;
+    parentAgentId?: string;
+    parentRunId?: string;
+    messageMode?: string;
+  } | null;
   a2aActivities?: ActiveA2AActivity[];
 };
 export type WorkflowWaitRecovery = {
@@ -526,7 +543,8 @@ export type SessionTurn = {
   metadata?: {
     thoughtPartial?: boolean;
     replyTo?: ChatReplyReference;
-    source?: 'workflow-event';
+    source?: 'workflow-event' | 'a2a';
+    inboundEntryId?: string;
     completionEvent?: WorkflowCompletionEvent | null;
     lane?: 'main' | 'side_question';
     chatInput?: import('../features/chat/chatInputs').ChatInputMetadata;
@@ -664,7 +682,7 @@ export type ArchiveRunDetail = {
   // Optional for compatibility with older Core; never infer canonical state from prose.
   execution?: ArchiveExecution;
   toolHistory?: ArchiveToolHistory;
-  workflowEvent?: WorkflowCompletionEvent | null;
+  workflowEvent?: ArchiveWorkflowEvent | null;
   startedAt?: string | null;
   lastActivityAt?: string | null;
   completedAt?: string | null;
@@ -771,6 +789,7 @@ export type ArchiveRunListResponse = { ok: true; runs: ArchiveRunSummary[] };
 export type ArchiveRunResponse = { ok: true; run: ArchiveRunDetail };
 
 export type ChatSession = {
+  sessionUuid?: string;
   hasMore?: boolean;
   nextCursor?: string | null;
   id: string;

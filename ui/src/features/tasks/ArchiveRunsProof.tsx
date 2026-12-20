@@ -1,3 +1,4 @@
+import { RunRevisions, type Comparison } from './RunRevisions';
 import { minionOutcome } from '../../app/minionOutcome';
 import { useEffect, useRef, useState, type SyntheticEvent } from 'react';
 import ReactMarkdown from 'react-markdown';
@@ -8,7 +9,7 @@ import type {
   ArchiveRunDetail,
   ArchiveRunSummary,
   ArchiveVerification,
-  WorkflowCompletionEvent,
+  ArchiveWorkflowEvent,
 } from '../../app/api';
 import { archiveRepository, type ArchiveRepository } from './archiveRepository';
 import type { EventKey, ProofKey } from './archiveTypes';
@@ -209,7 +210,9 @@ async function copyText(text: string) {
   textarea.remove();
   return copied;
 }
-function workflowLabel(event: WorkflowCompletionEvent) {
+function workflowLabel(event: ArchiveWorkflowEvent) {
+  if (event.sourceType === 'webhook')
+    return ['Webhook', event.sourceName || event.sourceId, event.name].filter(Boolean).join(' · ');
   return [
     `GitHub conclusion: ${event.conclusion || 'Not recorded'}`,
     [
@@ -534,6 +537,7 @@ function mergeProofPage(
 }
 
 function ProofDetail({
+  comparison,
   onOpenEvent,
   run,
   repository = archiveRepository,
@@ -541,6 +545,7 @@ function ProofDetail({
   pageError,
   onLoad,
 }: {
+  comparison: Comparison;
   run: ArchiveRunDetail;
   pending: ArchiveProofSection | 'index' | null;
   pageError: { section: ArchiveProofSection | 'index'; message: string } | null;
@@ -705,6 +710,7 @@ function ProofDetail({
             </div>
           ))}
       </div>
+      <RunRevisions run={run} comparison={comparison} />
       <div className="proof-evidence-grid">
         <EvidenceList title="Actions / changes" items={run.evidence.changes} />
         <EvidenceList
@@ -936,6 +942,7 @@ function ProofShelf({
     if (linkedEntry) readerRef.current?.focus();
   }, [linkedEntry]);
   const moreRequest = useRef<AbortController | null>(null);
+  const [baseline, setBaseline] = useState<ArchiveRunSummary>();
   const [runs, setRuns] = useState<ArchiveRunSummary[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [hasMore, setHasMore] = useState(false);
@@ -1091,6 +1098,7 @@ function ProofShelf({
       <section className="archive-reader-pane" aria-label="Run proof" tabIndex={-1} ref={readerRef}>
         {selected ? (
           <ProofReader
+            comparison={{ baseline, setBaseline }}
             key={JSON.stringify([occurrenceKey(selected), selected.eventId])}
             target={selected}
             repository={repository}
@@ -1111,10 +1119,12 @@ function ProofShelf({
 }
 
 function ProofReader({
+  comparison,
   target,
   repository,
   onOpenEvent,
 }: {
+  comparison: Comparison;
   target: ProofSelection;
   repository: ArchiveRepository;
   onOpenEvent: ProofShelfProps['onOpenEvent'];
@@ -1222,6 +1232,7 @@ function ProofReader({
       )}
       {run ? (
         <ProofDetail
+          comparison={comparison}
           run={run}
           repository={repository}
           onOpenEvent={onOpenEvent}

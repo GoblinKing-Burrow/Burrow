@@ -110,7 +110,9 @@ const repairResult: ActiveSubagent = {
 };
 let unexpectedPaths: string[];
 
+let overrideChat = false;
 beforeEach(() => {
+  overrideChat = false;
   localStorage.clear();
   localStorage.setItem('hc.selectedAgentId', 'hatchet');
   vi.useFakeTimers();
@@ -140,7 +142,9 @@ beforeEach(() => {
         agents: runtimeAgents.map((agent) => ({
           agent,
           sessionId: sessions[agent.id],
-          selection: null,
+          selection: overrideChat
+            ? { connectionId: 'c', model: 'second', reasoningEffort: 'high', temperature: 0 }
+            : null,
           contexts: {},
           status: {
             ...(workingSessions[agent.id] && {
@@ -241,7 +245,21 @@ beforeEach(() => {
     }
     if (url.pathname === '/api/chat/inputs') return { generation: 1, inputs: [] };
     if (url.pathname === '/api/conversation-settings')
-      return { ok: true, models: {}, projectId: null };
+      return {
+        ok: true,
+        models:
+          !overrideChat || options?.method === 'PATCH'
+            ? {}
+            : {
+                hatchet: {
+                  modelConnectionId: 'c',
+                  model: 'second',
+                  effort: 'low',
+                  temperature: 1.4,
+                },
+              },
+        projectId: null,
+      };
     if (url.pathname === '/api/task-board/conversation-project') return { ok: true, project: null };
     if (url.pathname === '/api/task-board/projects') return { projects: [] };
     unexpectedPaths.push(path);
@@ -594,4 +612,32 @@ describe('App minion navigation integration', () => {
     await click('Select Hatchet');
     expectTranscript('hatchet', 'named-root');
   });
+});
+
+it('selects Use default model for the current private chat', async () => {
+  overrideChat = true;
+  await act(async () => {
+    render(
+      <ConfirmProvider>
+        <App />
+      </ConfirmProvider>,
+    );
+  });
+  await click('Chat Settings');
+  const effort = screen.getByLabelText('Effort') as HTMLSelectElement;
+  const temp = screen.getByRole('slider') as HTMLInputElement;
+  expect([effort.value, temp.value]).toEqual(['low', '1.4']);
+  await click('Use default model');
+  expect([effort.value, temp.value]).toEqual(['high', '0']);
+  expect(screen.getByText('Using default model')).toBeTruthy();
+  expect(
+    vi
+      .mocked(api)
+      .mock.calls.some(
+        ([path, options]) =>
+          path.startsWith('/api/conversation-settings?') &&
+          options?.method === 'PATCH' &&
+          JSON.parse(String(options.body)).models.hatchet === null,
+      ),
+  ).toBe(true);
 });

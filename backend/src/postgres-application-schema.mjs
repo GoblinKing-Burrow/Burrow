@@ -1,3 +1,7 @@
+import { AGENT_HISTORY_RUNS_SQL } from './agent-history-runs.mjs';
+import { POSTGRES_AGENT_HISTORY_SQL } from './agent-history-sql.mjs';
+import { POSTGRES_WORKFLOW_WEBHOOK_SQL } from './workflow-webhook.mjs';
+import { POSTGRES_SESSION_UUID_SQL } from './postgres-session-schema.mjs';
 import { REPORTING_VIEWS_SQL } from './postgres-reporting-views.mjs';
 import { POSTGRES_TASK_FOCUS_SQL } from './postgres-task-focus.mjs';
 import { POSTGRES_CONVERSATION_STATISTICS_SQL } from './postgres-conversation-statistics.mjs';
@@ -650,4 +654,7 @@ ALTER TABLE scheduled_jobs ADD CONSTRAINT scheduled_jobs_target_check CHECK (
 ` },
   { version: 151, name: 'sheet-reference-text', sql: 'ALTER TABLE agent_reference_sheets ADD COLUMN reference_text TEXT;' },
   { version: 152, name: 'reporting-views', sql: REPORTING_VIEWS_SQL },
+  { version: 153, name: 'session-instance-uuid', sql: POSTGRES_SESSION_UUID_SQL },
+  { version: 154, name: 'generic-workflow-webhooks', sql: POSTGRES_WORKFLOW_WEBHOOK_SQL },
+  { version: 155, name: 'agent-change-history', sql: POSTGRES_AGENT_HISTORY_SQL + AGENT_HISTORY_RUNS_SQL },
 ]);
