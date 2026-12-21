@@ -22,6 +22,7 @@ import { createChatSessionService, publicChatProgress } from './ui/chat-session-
 import { createModLifecycleService } from './ui/mod-lifecycle-service.mjs';
 import { createPostgresAnthropicCoordinationStore } from '../src/anthropic-coordination-store.mjs';
 import { createPostgresOpenAiResetStore } from '../src/postgres-openai-reset-store.mjs';
+import { startOpenAiAuthGuardian } from '../src/openai-auth-guardian.mjs';
 import { startOpenAiResetScheduler } from '../src/openai-reset-scheduler.mjs';
 import { activeSessionDetail } from './ui/active-session-detail.mjs';
 import { assertModAgentAvailable, hasActiveAgentOwner } from '../src/mod-agent-runtime.mjs';
@@ -47,7 +48,7 @@ import { createModMinionBridgeRuntime } from '../src/mod-minion-bridge-runtime.m
 import { createModTextGenerator } from '../src/mod-capabilities.mjs';
 import { migrateLegacyExecutionProviderApproval } from '../src/execution-provider-approval.mjs';
 import { authorizedChangeActor, withChangeActor } from '../src/change-actor.mjs';
-import { createCoreApiDispatcher, coreApiCaller } from '../src/core-api-dispatch.mjs';
+import { createCoreApiDispatcher, coreApiCaller, canAdministerCore } from '../src/core-api-dispatch.mjs';
 import { createModAuthority, createModAuthorityRoute } from '../src/mod-authority.mjs';
 import { createProviderUsageService } from '../src/provider-usage-service.mjs';
 import { createBackgroundLifecycle, createCoordinatedShutdown } from '../src/background-lifecycle.mjs';
@@ -1950,8 +1951,7 @@ async function handleRequest(req, res) {
     const dispatch = async () => {
       if (await agentHistoryRoute({req,res,url,internal,pool:postgresApplication.pool,sendJson,readJsonBody})) return;
     if (await mcpAppRoute({ req, res, url, authority, internal })) return;
-    // Reset inventory/activation are Boss UI actions, never Core-agent or scoped-token actions.
-    if (url.pathname.startsWith('/api/models/anthropic/reset-') && (internal || req.burrowApiToken)) return sendJson(res, 403, {ok:false,error:'boss_authorization_required'});
+    if (url.pathname.startsWith('/api/models/anthropic/reset-') && !canAdministerCore(req, internal)) return sendJson(res, 403, {ok:false,error:'boss_authorization_required'});
     if (await completionEventRoute({ req, res, url, internal })) return;
     if (req.method === 'GET' && url.pathname === '/api/auth/validate') {
       const runtime = await runtimeConfig();
@@ -2097,7 +2097,7 @@ async function handleRequest(req, res) {
     if (await archiveReadProcess.route({ req, res, url })) return;
     if (await conversationSettingsRoute({ req, res, url, internal })) return;
     if (await operatorDecisionRoute({ req, res, url, internal })) return;
-    if (req.method === 'DELETE' && url.pathname.startsWith('/api/sessions/') && (internal || req.burrowApiToken)) {
+    if (req.method === 'DELETE' && url.pathname.startsWith('/api/sessions/') && !canAdministerCore(req, internal)) {
       return sendJson(res, 403, { ok: false, error: 'boss_authorization_required' });
     }
     if (await sessionRoute({ req, res, url })) return;
@@ -2105,7 +2105,7 @@ async function handleRequest(req, res) {
     if (await generalSettingsRoute({ req, res, url })) return;
     if (await dreamRoute({ req, res, url })) return;
     if (await skillSourceRoute({ req, res, url })) return;
-    if ((url.pathname === '/api/settings/model-connections/antigravity-oauth' || url.pathname.startsWith('/api/settings/model-connections/antigravity-oauth/')) && (internal || req.burrowApiToken)) return sendJson(res, 403, { ok: false, error: 'boss_authorization_required' });
+    if ((url.pathname === '/api/settings/model-connections/antigravity-oauth' || url.pathname.startsWith('/api/settings/model-connections/antigravity-oauth/')) && !canAdministerCore(req, internal)) return sendJson(res, 403, { ok: false, error: 'boss_authorization_required' });
     if (await sqlReportingRoute({ req, res, url, internal })) return;
     if (await settingsRoute({ req, res, url, internal })) return;
     if (req.method === 'GET' && url.pathname === '/api/memory/brain-promotion-candidates') return sendJson(res, 200, await brainPromotionCandidates(Object.fromEntries(url.searchParams)));
@@ -2138,6 +2138,7 @@ function closeOnlyProducer(resource) {
   let closing = null;
   return { stop() { closing ||= Promise.resolve().then(() => resource.close()); closing.catch(() => {}); }, close() { this.stop(); return closing; } };
 }
+const openaiAuthGuardian = startOpenAiAuthGuardian(modelsStore(), { logger: serverLogger });
 const openaiResetScheduler = startOpenAiResetScheduler(pollExpiringResets, { logger: serverLogger });
 const archiveReadProducer = closeOnlyProducer(archiveReadProcess);
 const skillSyncProducer = closeOnlyProducer(skillGitSync);
@@ -2164,7 +2165,7 @@ const closeRuntimeResources = createCoordinatedShutdown({
     httpClosePromise = Promise.all([new Promise(resolve => server.close(() => resolve())), mcpAppListener?.close()]);
     server.closeIdleConnections?.();
   },
-  producers: () => [groupChatService, openaiResetScheduler, archiveReadProducer, skillSyncProducer, forgeProducer, managedSkillSynchronizer, modDistributionProducer, completionEventRunner, followThroughRunner, workflowFollowThroughRunner, chatInputRunner, externalTurnDispatcher, generationDispatcher, conversationService, minionDispatcher, requestLifecycle, startupLifecycle, modStartupLifecycle, scheduledJobScheduler, dreamCycleScheduler, tiddleScheduler, modContinuity, retentionScheduler, installStagingCleanupScheduler, recoveryContinuationScheduler, versionRefreshProducer],
+  producers: () => [groupChatService, openaiAuthGuardian, openaiResetScheduler, archiveReadProducer, skillSyncProducer, forgeProducer, managedSkillSynchronizer, modDistributionProducer, completionEventRunner, followThroughRunner, workflowFollowThroughRunner, chatInputRunner, externalTurnDispatcher, generationDispatcher, conversationService, minionDispatcher, requestLifecycle, startupLifecycle, modStartupLifecycle, scheduledJobScheduler, dreamCycleScheduler, tiddleScheduler, modContinuity, retentionScheduler, installStagingCleanupScheduler, recoveryContinuationScheduler, versionRefreshProducer],
   beforeDrain: async () => {
     try {
       await recordActiveRunInterruptions({ stores: postgresApplication.stores, activeRuns: activeChatRuns, resolveAgentRuntime, reason: shutdownReason });

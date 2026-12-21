@@ -227,6 +227,7 @@ export type ProviderPool = {
 };
 
 export type ModelConnection = {
+  accountEmail?: string;
   disabled?: boolean;
   codexEligible?: boolean;
   claudeEligible?: boolean;
@@ -260,6 +261,7 @@ export type SessionSummary = {
   id: string;
   agentId?: string;
   externalModOwnerId?: string;
+  displayName?: string;
   label?: string;
   a2aPeerAgentId?: string;
   summary?: string;
@@ -543,7 +545,8 @@ export type SessionTurn = {
   metadata?: {
     thoughtPartial?: boolean;
     replyTo?: ChatReplyReference;
-    source?: 'workflow-event' | 'a2a';
+    source?: 'workflow-event' | 'a2a' | 'mod/external' | 'mod/follow-through';
+    externalTurn?: { ownerModId?: string; externalTurnId?: string };
     inboundEntryId?: string;
     completionEvent?: WorkflowCompletionEvent | null;
     lane?: 'main' | 'side_question';

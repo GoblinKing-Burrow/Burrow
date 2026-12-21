@@ -114,3 +114,33 @@ it('keeps the reserved Core inbox presentation outside provider label resolution
   expect(sessionDisplayLabel(inbox, 'a', labels)).toBe('A2A');
   expect(sessionDisplayLabel({ ...inbox, label: 'Saved inbox' }, 'a', labels)).toBe('Saved inbox');
 });
+
+it('uses the session display name instead of a Mod address, including while metadata loads', () => {
+  const id = 'mod:' + 'a'.repeat(64);
+  expect(sessionDisplayLabel({ id }, 'a')).toBe('Mod chat');
+  expect(
+    sessionDisplayLabel(
+      { id, agentId: 'a', displayName: 'Planning', externalModOwnerId: provider },
+      'a',
+    ),
+  ).toBe('Planning');
+});
+
+it('prefers a verified Mod label over the Core display name only for the exact session', () => {
+  const session = {
+    id: 'mod:' + 'a'.repeat(64),
+    agentId: 'a',
+    externalModOwnerId: provider,
+    displayName: 'Project manager',
+  };
+  const labels = new Map([[session.id, { modId: provider, label: 'Workshop' }]]);
+  expect(sessionDisplayLabel(session, 'a', labels)).toBe('Workshop');
+  expect(sessionDisplayLabel(session, 'a')).toBe(session.displayName);
+  expect(sessionDisplayLabel(session, 'b', labels)).toBe(session.displayName);
+  expect(sessionDisplayLabel({ ...session, externalModOwnerId: 'other' }, 'a', labels)).toBe(
+    session.displayName,
+  );
+  expect(sessionDisplayLabel({ ...session, id: 'mod:' + 'b'.repeat(64) }, 'a', labels)).toBe(
+    session.displayName,
+  );
+});

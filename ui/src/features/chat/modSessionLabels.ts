@@ -129,5 +129,6 @@ export function sessionDisplayLabel(
   ) {
     return claim.label;
   }
-  return label ?? id;
+  if (session.displayName?.trim()) return session.displayName;
+  return label ?? (id.startsWith('mod:') ? 'Mod chat' : id);
 }
