@@ -102,6 +102,15 @@ export async function updateGroupChannelTimestamp(rootDir, channelId, ts) {
   notifyGroupChannelChange({ rootDir, channelId });
 }
 
+export async function renameGroupChannel({ rootDir, channelId, name }) {
+  const id = safe(channelId, 'group_channel_id');
+  return withGroupChannelAdmission({ rootDir, channelId: id }, async () => {
+    const channel = await metadataStore(rootDir).rename(id, name);
+    if (channel) notifyGroupChannelChange({ rootDir, channelId: id });
+    return channel;
+  });
+}
+
 export async function addGroupChannelParticipants({ rootDir, channelId, participantAgentIds } = {}) {
   const participants = participantAgentIds.map(id => safe(id, 'group_participant_agent_id'));
   const channel = await metadataStore(rootDir).addParticipants(safe(channelId, 'group_channel_id'), participants);
@@ -124,6 +133,10 @@ export async function readGroupChannel({ rootDir, id, signal, deadline } = {}) {
   const channel = await metadataStore(rootDir).read(safe(id, 'group_channel_id'), { signal, deadline });
   signal?.throwIfAborted();
   return channel;
+}
+
+export async function listGroupChannelActivity({ rootDir }) {
+  return metadataStore(rootDir).listActivity();
 }
 
 export async function listGroupChannels({ rootDir, signal, deadline } = {}) {

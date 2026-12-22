@@ -111,6 +111,20 @@ afterEach(() => {
 });
 
 describe('Operator Decisions', () => {
+  it('updates the visible and accessible pending count while closed', async () => {
+    const { state, event } = fixture([]);
+    renderDecisions();
+    const trigger = await screen.findByRole('button', { name: 'Operator Decisions, 0 pending' });
+    expect(trigger.querySelector('.decisions-count')?.textContent).toBe('0');
+    state.rows.push(row('release', 'Release now?'));
+    await act(async () => event('data: {}\n\n'));
+    await screen.findByRole('button', { name: 'Operator Decisions, 1 pending' });
+    expect(trigger.querySelector('.decisions-count')?.textContent).toBe('1');
+    expect(screen.queryByRole('dialog')).toBeNull();
+    open();
+    expect(screen.getByRole('dialog').querySelector('.decisions-count')?.textContent).toBe('1');
+  });
+
   it('keeps a global count, pages the inbox, sends only the chosen index, and shows recorded history', async () => {
     setBasicCredentials('king', 'fixture password');
     const { requests } = fixture([

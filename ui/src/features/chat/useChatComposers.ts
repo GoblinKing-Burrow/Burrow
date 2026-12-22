@@ -9,6 +9,7 @@ import type { Agent, Tab } from '../../app/types';
 type ChatComposerOptions = {
   agents?: Agent[];
   groupVisible?: boolean;
+  onRoomDeleted?: (id: string) => void;
   activeTabId?: string;
   selectedAgentId: string;
   sessionId?: string;
@@ -26,6 +27,7 @@ type ChatComposerOptions = {
 export function useChatComposers({
   agents,
   groupVisible = false,
+  onRoomDeleted,
   activeTabId,
   sessionId = '',
   selectedAgentId,
@@ -78,6 +80,47 @@ export function useChatComposers({
   const [roomsError, setRoomsError] = useState('');
   const [roomListRevision, setRoomListRevision] = useState(0);
   const reloadRooms = () => setRoomListRevision((current) => current + 1);
+  const syncTabNames = useCallback(
+    (names: Map<string, string>) => {
+      const labelFor = (tab: Tab) =>
+        tab.kind === 'group' && tab.channelId ? names.get(tab.channelId) : undefined;
+      if (!tabsRef.current.some((tab) => (labelFor(tab) ?? tab.label) !== tab.label)) return;
+      setTabs((current) =>
+        current.map((tab) => {
+          const label = labelFor(tab);
+          return label && label !== tab.label ? { ...tab, label } : tab;
+        }),
+      );
+    },
+    [setTabs],
+  );
+  const syncRoomName = useCallback(
+    (id: string, name: string) => {
+      syncTabNames(new Map([[id, name]]));
+      setRooms((current) =>
+        current.some((room) => room.id === id && room.name !== name)
+          ? current.map((room) => (room.id === id ? { ...room, name } : room))
+          : current,
+      );
+    },
+    [syncTabNames],
+  );
+  const renameRoom = async (id: string, value: string) => {
+    const name = value.trim();
+    if (!name) throw new Error('Give the group chat a name.');
+    const response = await api<{ ok: boolean; channel?: { id: string; name: string } }>(
+      `/api/group-channels/${encodeURIComponent(id)}`,
+      {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ name }),
+      },
+    );
+    if (!response.ok || response.channel?.id !== id || response.channel.name !== name)
+      throw new Error('Invalid rename response.');
+    syncRoomName(id, response.channel.name);
+    reloadRooms();
+  };
   const creatingGroup = useRef(false);
   const groupNavigation = useRef({ groupVisible, activeTabId });
   if (
@@ -98,28 +141,26 @@ export function useChatComposers({
         if (!isLive()) return;
         if (!response.ok || !Array.isArray(response.channels))
           throw new Error('Invalid room list from server.');
-        setRooms(
-          response.channels.flatMap((value: unknown) => {
-            if (!value || typeof value !== 'object') return [];
-            const room = value as Record<string, unknown>;
-            return typeof room.id === 'string' &&
-              room.id &&
-              !deletedRooms.current.has(room.id) &&
-              typeof room.name === 'string'
-              ? [
-                  {
-                    id: room.id,
-                    name: room.name,
-                    participantAgentIds: Array.isArray(room.participantAgentIds)
-                      ? room.participantAgentIds.filter(
-                          (id): id is string => typeof id === 'string',
-                        )
-                      : [],
-                  },
-                ]
-              : [];
-          }),
-        );
+        const listed = response.channels.flatMap((value: unknown) => {
+          if (!value || typeof value !== 'object') return [];
+          const room = value as Record<string, unknown>;
+          return typeof room.id === 'string' &&
+            room.id &&
+            !deletedRooms.current.has(room.id) &&
+            typeof room.name === 'string'
+            ? [
+                {
+                  id: room.id,
+                  name: room.name,
+                  participantAgentIds: Array.isArray(room.participantAgentIds)
+                    ? room.participantAgentIds.filter((id): id is string => typeof id === 'string')
+                    : [],
+                },
+              ]
+            : [];
+        });
+        setRooms(listed);
+        syncTabNames(new Map(listed.map((room) => [room.id, room.name])));
       })
       .catch((error: Error) => {
         if (isLive()) setRoomsError(`Could not load group chats: ${error.message}`);
@@ -128,7 +169,7 @@ export function useChatComposers({
         if (isLive()) setRoomsLoading(false);
       });
     return () => controller.abort();
-  }, [groupVisible, roomListRevision]);
+  }, [groupVisible, roomListRevision, syncTabNames]);
   const openExistingGroup = useCallback(
     (room: { id: string; name: string }) => {
       if (
@@ -175,6 +216,7 @@ export function useChatComposers({
       );
       if (!response.ok || response.id !== target.id) throw new Error('Invalid deletion response.');
       deletedRooms.current.add(target.id);
+      onRoomDeleted?.(target.id);
       setRooms((current) => current.filter((room) => room.id !== target.id));
       setTabs((current) =>
         current.filter((tab) => tab.kind !== 'group' || tab.channelId !== target.id),
@@ -371,6 +413,8 @@ export function useChatComposers({
       requestDelete,
       cancelDelete,
       deleteGroup,
+      renameRoom,
+      syncRoomName,
       roomsLoading,
       reload: reloadRooms,
       roomsError,
