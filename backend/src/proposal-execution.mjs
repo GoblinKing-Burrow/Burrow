@@ -15,7 +15,7 @@ import { listAgentPeers } from './agent-directory-tool.mjs';
 import { GROUP_CHAT_TOOLS } from './group-chat-contract.mjs';
 import { executeGroupChatTool } from './group-chat-tools.mjs';
 import { sendAgentMessage } from './agent-chat-tool.mjs';
-import { agentRulesTool, executeRulesEdit } from './agent-rules-tool.mjs';
+import { importantNotesTool, executeImportantNotesEdit } from './important-notes-tool.mjs';
 import { executeToolsProfile, toolsProfileTools } from './agent-profile-tool.mjs';
 import { createAgentScheduledJob, executeAgentScheduledJobTool } from './agent-scheduled-job-tool.mjs';
 import { executeContinuityHandoffWriteTool, executeRollingContinuitySearchTool, executeSessionHandoffReadTool, executeWorkingMemoryRecordTool, executeWorkingMemorySearchTool } from './memory-tool-executor.mjs';
@@ -29,6 +29,7 @@ import { invokeMcpTool } from './mcporter-adapter.mjs';
 import { executeMcpTool } from './mcp-tool-executor.mjs';
 import { activeModAgentProvider, executeModAgentTool } from './mod-agent-runtime.mjs';
 import { executeForgeTool, forgeFailure } from './forge-agent-tools.mjs';
+import { readReference, searchOtherDialogue } from './reference-read.mjs';
 import { viewForgeArtifactReference } from './forge-artifact-reference.mjs';
 import { protectToolOutput } from './protected-values.mjs';
 import { inspectRuntimeContext } from './runtime-context-inspect.mjs';
@@ -61,7 +62,7 @@ export async function executeReviewedProposalActions({ conversationStore = null,
     agentId = executionContext.agentId;
     sessionId = executionContext.sessionId;
     conversationId = executionContext.conversationId;
-  } else if (actions.some(action => action.tool === 'mcp_call' || action.tool === 'mod_agent_tool' ||
+  } else if (actions.some(action => action.tool === 'reference_read' || action.tool === 'mcp_call' || action.tool === 'mod_agent_tool' ||
       (action.tool === 'shell_exec' && Object.keys(action.protectedBindings ?? {}).length))) {
     // Establish the same trusted tuple before invoking a potential issuer or consumer.
     for (const [key, value] of Object.entries({ agentId, sessionId, conversationId })) {
@@ -344,6 +345,16 @@ export async function executeReviewedProposalActions({ conversationStore = null,
       continue;
     }
 
+    if (action.tool === 'reference_read') {
+      const call = { tool: action.tool, toolCallId: action.toolCallId || null };
+      const started = await traceLogger?.toolStart?.(call);
+      const result = await readReference(action.reference, executionContext, abortSignal);
+      toolResults.push(result);
+      await (traceLogger?.toolEnd || traceLogger?.tool)?.({ ...call, activityId: started?.payload?.activityId,
+        ok: result.ok, kind: result.kind, error: result.error });
+      continue;
+    }
+
     if (action.tool === 'run_evidence_search') {
       const started = await traceLogger?.toolStart?.({ tool: action.tool, query: action.query });
       const result = await searchAgentRunEvidence({ conversationStore: conversationStore || executionContext?.conversationStore || executionContext?.stores?.conversations, agentId: agentId || executionContext?.agentId, sessionId: sessionId || executionContext?.sessionId, query: action.query, limit: action.limit });
@@ -355,7 +366,9 @@ export async function executeReviewedProposalActions({ conversationStore = null,
     if (action.tool === 'session_search') {
       const started = await traceLogger?.toolStart?.({ tool: 'session_search', toolCallId: action.toolCallId || null, query: action.query, scope: action.sessionScope });
       let result;
-      try { result = await searchAgentSessionEvidence({
+      try { result = action.sourceAgentId != null && action.sourceAgentId !== executionContext?.agentId
+        ? await searchOtherDialogue(action, executionContext, abortSignal)
+        : await searchAgentSessionEvidence({
         conversationStore: conversationStore || executionContext?.conversationStore || executionContext?.stores?.conversations,
         continuityStore: executionContext?.stores?.continuity,
         rootDir: executionContext?.agentWorkspaceRoot || rootDir,
@@ -518,9 +531,9 @@ export async function executeReviewedProposalActions({ conversationStore = null,
       await (traceLogger?.toolEnd || traceLogger?.tool)?.({ tool: 'tasks_delete', ...(started?.payload?.activityId ? { activityId: started.payload.activityId } : {}), ok: result.ok, task: result.task || null, error: result.error || null });
       continue;
     }
-    if (action.tool === agentRulesTool) {
-      const started = await traceLogger?.toolStart?.({ tool: agentRulesTool, toolCallId: action.toolCallId });
-      const result = await executeRulesEdit(action, executionContext);
+    if (action.tool === importantNotesTool) {
+      const started = await traceLogger?.toolStart?.({ tool: importantNotesTool, toolCallId: action.toolCallId });
+      const result = await executeImportantNotesEdit(action, executionContext);
       toolResults.push(result);
       await (traceLogger?.toolEnd || traceLogger?.tool)?.({ ...result, activityId: started?.payload?.activityId });
       continue;
