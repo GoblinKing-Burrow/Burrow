@@ -144,11 +144,24 @@ function toolRoundChars(round = []) {
   }, 0);
 }
 
+// This is the Core result envelope, not an inspection of file content or
+// dialogue. It also survives adapters that serialize away message metadata.
+export function isRetainedResultEnvelope(value) {
+  return (value?.historical === true && value.argumentsOmitted === true && value.resultOmitted === true)
+    || (value?.tool === 'run_evidence_read' && value.historicalReference != null);
+}
+
 function compactReceiptFact(round = []) {
   const calls = round.find((message) => message?.role === 'assistant' && Array.isArray(message.tool_calls))?.tool_calls || [];
   const results = round.filter((message) => message?.role === 'tool');
   return calls.map((call, index) => {
     const result = results[index];
+    // Historical references are all-or-nothing native pairs. Never move a
+    // displaced locator or a historical page into an active prose recap.
+    if (call.function?.name === 'run_evidence_read') return null;
+    try {
+      if (isRetainedResultEnvelope(JSON.parse(result?.content))) return null;
+    } catch { /* Ordinary non-JSON tool output. */ }
     const resultText = renderedContent(result?.content).replace(/\s+/g, ' ').trim();
     const name = String(call?.function?.name || 'tool').slice(0, 120);
     const callId = String(call?.id || result?.tool_call_id || '').slice(0, 80);
@@ -188,7 +201,7 @@ function clipEvidenceFact(fact, maxChars) {
 }
 
 function exchangeEvidenceMessage(rounds = [], priorEvidence = '', maxChars = 0) {
-  const facts = rounds.flatMap(compactReceiptFact);
+  const facts = rounds.flatMap(compactReceiptFact).filter(Boolean);
   if (!facts.length && !priorEvidence) return null;
   const lines = [
     '# exchange-evidence',
@@ -261,10 +274,11 @@ export function pruneProviderToolResults(messages = [], { maxChars, maxToolRound
       if (retained.includes(protocolRounds[index])) return round;
       // Encrypted Responses rounds can attach visible assistant prose to the
       // call-bearing message. Dropping the protocol pair must not drop that
-      // conversation state with it.
+      // conversation state with it. Build prose, not an empty protocol shell:
+      // no owner state belongs to a displaced tool round.
       const pending = round[0];
       const prose = pending?.role === 'assistant' && Array.isArray(pending.tool_calls) && renderedContent(pending.content)
-        ? [{ ...pending, tool_calls: undefined, responsesReasoning: undefined, responsesOutputOrder: undefined, responsesOutputOwner: undefined, responsesPersistentRunId: undefined }]
+        ? [{ role: 'assistant', content: pending.content, ...(Object.hasOwn(pending, 'phase') ? { phase: pending.phase } : {}) }]
         : [];
       return [...prose, ...round.slice(1).filter(message => message.role !== 'tool')];
     })],

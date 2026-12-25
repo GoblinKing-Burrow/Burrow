@@ -1,5 +1,6 @@
 import { ReferenceNavigation, type Reference, referenceText } from './app/references';
 import { ModDirectoryContext } from './app/modSpeaker';
+import { resetDefaults } from './features/chat/resetDefaults';
 import { useConfirm } from './app/ConfirmDialog';
 import { taskIdFromLocation } from './features/tasks/taskLinks';
 import {
@@ -235,6 +236,7 @@ function AppContent({ discovery }: { discovery: ReturnType<typeof useModDiscover
     parentSessionIdForAgent,
     captureSessionIdentity,
     resetSession,
+    applyDefaultResets,
     appendTurn,
     appendTransientTurn,
     storeToolActivity,
@@ -527,6 +529,30 @@ function AppContent({ discovery }: { discovery: ReturnType<typeof useModDiscover
     if (closingRoom) groupActivity.dismiss(closingRoom);
     setTabs((all) => all.filter((tab) => tab.id !== id));
     if (activeTabId === id) setActiveTabId('chat');
+  };
+  const [resettingDefaults, setResettingDefaults] = useState(false);
+  const [resetError, setResetError] = useState('');
+  const resetAllDefaults = async () => {
+    if (resettingSessionRef.current) return;
+    resettingSessionRef.current = true;
+    try {
+      if (
+        !(await confirmDelete({
+          title: 'Reset all default sessions?',
+          message:
+            'Archive and reset the default conversation for every agent. Busy and empty sessions will be skipped. Named sessions and group chats will not change.',
+          confirmLabel: 'Reset All',
+          tone: 'danger',
+        }))
+      )
+        return;
+      setResettingDefaults(true);
+      setResetError('');
+      setResetError(await resetDefaults(applyDefaultResets));
+    } finally {
+      resettingSessionRef.current = false;
+      setResettingDefaults(false);
+    }
   };
   const startNewSession = async (permanent = false) => {
     if (permanent && !allowPrivatePersistent) return;
@@ -966,6 +992,8 @@ function AppContent({ discovery }: { discovery: ReturnType<typeof useModDiscover
             sessionId={sessionId}
             onSessionChange={selectSession}
             onNewSession={() => startNewSession()}
+            onResetDefaults={resetAllDefaults}
+            resettingDefaults={resettingDefaults}
             deleting={deleting}
             onDeleteSession={allowPrivatePersistent ? () => startNewSession(true) : undefined}
             onNewNamedSession={composers.session.open}
@@ -1290,6 +1318,14 @@ function AppContent({ discovery }: { discovery: ReturnType<typeof useModDiscover
   return (
     <ReferenceNavigation.Provider value={openReference}>
       {cockpit}
+      {resetError && (
+        <div className="chat-error default-reset-error" role="alert">
+          <span>{resetError}</span>
+          <button className="secondary" type="button" onClick={() => setResetError('')}>
+            Dismiss
+          </button>
+        </div>
+      )}
       {reader && (
         <Suspense fallback={null}>
           <ReferenceReader

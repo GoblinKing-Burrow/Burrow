@@ -1,3 +1,4 @@
+import { createEvidenceReplay } from './retained-tool-evidence.mjs';
 import { groupSessionId } from './group-session-id.mjs';
 import { checkoutRoute, openTaskCheckout } from './task-checkout.mjs';
 import { startPersistent } from './persistent-turn.mjs';
@@ -631,7 +632,7 @@ async function runAskChatUnserialized({
     excluded: modAgent || minionDepth.depth !== 0 || contextBoundary || followThrough || workflowFollowThrough || recoveryTurn || externalTurnMetadata ||
       (!decisionTask && (completionEvent || turnSourceName === 'scheduled' || (incomingAgentMessage && !groupChannelContext))),
   }));
-  const executionContext = createRuntimeExecutionContext({ taskCheckout,
+  const executionContext = createRuntimeExecutionContext({ taskCheckout, resetGeneration: Number(priorSession.metadata?.resetGeneration || 0),
     steeredLinks, operatorLinkText: allowOperatorLinks && operatorTurn && !decisionTask && !recoveryTurn && !followThrough && !workflowFollowThrough &&
       !contextBoundary && minionDepth.depth === 0 && (['chat','operator','operator-chat','group-channel'].includes(turnSourceName) || chatInput?.operatorLinks === true)
       ? message : null,
@@ -720,7 +721,11 @@ async function runAskChatUnserialized({
   const { sessionRecall, runEvidence, contextSupport } = supportContext;
   const albdruckRecall = null; // Saved knowledge requires an explicit agent tool call.
   const groupConversation = groupChannelContext ? groupConversationAuthority({ context: groupChannelContext, store: stores.conversations, agentId: runtimeState.agentId, sessionId: resolvedSessionId }) : null;
+  // Never reclaim active or deferred work on the strength of a transport boundary.
+  const evidenceReplay = groupConversation || priorSession.metadata?.forkedFrom || contextBoundary || recoveryTurn || followThrough || workflowFollowThrough || completionEvent || modAgent
+    ? null : createEvidenceReplay(executionContext, { ownedSnapshot: true });
   const preparedContext = await prepareContextForTurn({
+    evidenceReplay,
     conversation: groupConversation,
     rootDir: sessionRoot,
     dataRoot: sessionRoot,
@@ -802,7 +807,7 @@ async function runAskChatUnserialized({
   const modelTask = message;
   let promptContext;
   try {
-    promptContext = await prepareRuntimePromptContext({ shouldCallModel, externalOwner: externalTurnMetadata?.ownerModId, rootDir, sessionRoot, resolvedSessionId, preparedContext, runtimeState, runtimeConfig, agentRuntime, stores, route, ambientWorkingContext, structuredSubagents, extraEyesReview, dreamPreload, childEvidence, sessionRecall, runEvidence, albdruckRecall, groupChannelContext, groupConversation, promptAttachments, attachmentManifest, modelTask, logger, modelConfig, executionContext, modAgentContext, sharedModContext: await sharedContinuation.admit(sharedModContext), incomingAgentMessage, operatorTurn: operatorTurn && !decisionTask, currentSpeaker: turnSourceName === 'scheduled' ? 'scheduler' : null, chatReply, recoveryManifest: recoveryTurn ? continuity.recoveryManifest : null, signal: normalizedArgs.abort_signal, temporalContext: { turnStartedAt, lastOperatorMessageAt, timezone: await operatorTimezone(stores.metadata) } });
+    promptContext = await prepareRuntimePromptContext({ evidenceReplay, shouldCallModel, externalOwner: externalTurnMetadata?.ownerModId, rootDir, sessionRoot, resolvedSessionId, preparedContext, runtimeState, runtimeConfig, agentRuntime, stores, route, ambientWorkingContext, structuredSubagents, extraEyesReview, dreamPreload, childEvidence, sessionRecall, runEvidence, albdruckRecall, groupChannelContext, groupConversation, promptAttachments, attachmentManifest, modelTask, logger, modelConfig, executionContext, modAgentContext, sharedModContext: await sharedContinuation.admit(sharedModContext), incomingAgentMessage, operatorTurn: operatorTurn && !decisionTask, currentSpeaker: turnSourceName === 'scheduled' ? 'scheduler' : null, chatReply, recoveryManifest: recoveryTurn ? continuity.recoveryManifest : null, signal: normalizedArgs.abort_signal, temporalContext: { turnStartedAt, lastOperatorMessageAt, timezone: await operatorTimezone(stores.metadata) } });
   } catch (error) {
     // Context preparation can reject before returning its final inspection.
     // Route that exact budget failure through the same durable blocked owner,
@@ -815,7 +820,6 @@ async function runAskChatUnserialized({
   }
   const { turnContext, conversationContext, prompt, finalPromptInspection, contextCompression } = promptContext;
   if (finalPromptInspection.pressure === 'blocked') {
-    const content = 'I could not safely fit the final prompt inside the configured model context window after compression. I should not call the model with an over-budget prompt.';
     return await commitTerminalResult({
       branch: 'prompt_context_over_budget',
       finalize: () => finalizeBlockedRuntimeResult({
@@ -834,9 +838,10 @@ async function runAskChatUnserialized({
         backgroundWork: trackedBackgroundWork,
         blockedReason: 'prompt_context_over_budget',
         blockers: ['prompt_context_over_budget'],
-        content,
+        promptBudget: finalPromptInspection,
+        content: '',
         userTurn: null,
-        assistantTurn: { role: 'assistant', content, metadata: { decision: 'blocked', blockedReason: 'prompt_context_over_budget', contextCompression } },
+        assistantTurn: { role: 'assistant', content: '', metadata: { decision: 'blocked', blockedReason: 'prompt_context_over_budget', contextCompression } },
         subjectScope: verifiedSubjectScope,
       }),
     });
