@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { memoryEraRoute } from './ui/memory-era-routes.mjs';
+import { innerSelfRoute } from './ui/inner-self-routes.mjs';
 import { agentHistoryRoute } from "./ui/agent-history-routes.mjs";
 import { createConversationSettingsRoutes } from './ui/conversation-settings-routes.mjs';
 import { effectiveAgentModelSelection } from '../src/agent-model-selection.mjs';
@@ -298,7 +300,7 @@ const {
   submitClaudeCodeLoginApi, cancelClaudeCodeLoginApi, importClaudeCodeLoginApi,
   startOpenAiOAuthLoginApi, openAiOAuthLoginStatus, submitOpenAiOAuthLoginApi,
   cancelOpenAiOAuthLoginApi, claudeCliCredentialStatus, importClaudeCliCredential,
-  agentModelSelection, saveAgentModelSelection, resetAgentModelSelection, agentMinionModelSelection,
+  toolReasoningSettings, saveToolReasoningSettings, agentModelSelection, saveAgentModelSelection, resetAgentModelSelection, agentMinionModelSelection,
   saveAgentMinionModelSelection, agentMinionSettings, saveAgentMinionSettings, globalMinionSettings, saveGlobalMinionSettings, minionProfiles, createMinionProfile, updateMinionProfile,
   chatIdentities, saveChatIdentity, discoverModelConnection, saveModelConnection,
   resolveModelConnectionChatBody,
@@ -578,7 +580,10 @@ async function archiveSummaryModelConfig(agentId) {
   if (!selection?.connectionId || !selection?.model) return null;
   return resolveModelConfig({ stores: postgresApplication.stores, agentId: null, modelConnectionId: selection.connectionId, model: selection.model, reasoningEffort: selection.reasoningEffort || 'off', temperature: selection.temperature ?? 0 });
 }
-async function archiveSummaryForSession({ agentId, rootDir, sessionId, expectedSessionUuid } = {}) {
+async function archiveSummaryForSession(input = {}) {
+  return postgresApplication.stores.memoryEras.during(input.agentId, () => archiveSummaryForSessionInEra(input));
+}
+async function archiveSummaryForSessionInEra({ agentId, rootDir, sessionId, expectedSessionUuid } = {}) {
   if (!expectedSessionUuid) return null;
   const modelConfig = await archiveSummaryModelConfig(agentId);
   if (!modelConfig) return null;
@@ -592,7 +597,10 @@ async function archiveSummaryForSession({ agentId, rootDir, sessionId, expectedS
   return store.patchMetadata({agentId,sessionId,expectedSessionUuid,metadata:{archiveSummary:summary,archiveSummaryStatus:'ready',archiveSummarizedAt:new Date().toISOString()}});
 }
 
-async function archiveSummaryForReset({ agentId, rootDir, sessionId, archiveId = null, archivedPath = null } = {}) {
+async function archiveSummaryForReset(input = {}) {
+  return postgresApplication.stores.memoryEras.during(input.agentId, () => archiveSummaryForResetInEra(input));
+}
+async function archiveSummaryForResetInEra({ agentId, rootDir, sessionId, archiveId = null, archivedPath = null } = {}) {
   if (!archiveId) return null;
   const store = postgresApplication.stores.conversations;
   const transcript = await store.exportArchiveTranscript({agentId,sessionId,archiveId});
@@ -621,7 +629,7 @@ const { readUiAuthRecord, uiAuthSettings, saveUiAuthSettings } = createUiAuthSer
 async function runtimeConfig(agentId = null) {
   // HTTP authorization, identity, status and context inspect model metadata,
   // not execution credentials. Actual turns resolve those in app-runtime.
-  const runtime = await loadRuntimeConfig({ rootDir: projectRoot, args: { runtime_root: runtimeRoot, agent_id: String(agentId || '') }, stores: postgresApplication.stores, tolerateModelResolutionError: true, resolveModelCredentials: false });
+  const runtime = await loadRuntimeConfig({ rootDir: projectRoot, args: { runtime_root: runtimeRoot, agent_id: String(agentId || '') }, stores: postgresApplication.stores, tolerateModelResolutionError: true, resolveModelCredentials: false, agentChat: true });
   observeAuthEnvironmentOverride(runtime);
   return runtime;
 }
@@ -671,7 +679,11 @@ async function createAgent(body = {}) {
     // metadata record, the first /api/sessions request returns an empty list
     // until some later action happens to materialize the session.
     await postgresApplication.stores.conversations.updateMetadata({ agentId: agent.id, sessionId: 'default', update: (metadata) => metadata });
-
+    // Materialize the normal identity documents before Inner Self can reserve
+    // orientation. A new agent must answer alongside a complete profile, not
+    // race profile setup with a catalog-default model.
+    await postgresApplication.stores.profiles.ensure(agent);
+    postgresApplication.stores.innerSelf.wake();
     return { ok: true, agent, context: { agentWorkspaceRoot: context.agentWorkspaceRoot, agentDataRoot: context.agentDataRoot, skillsRoot: context.skillsRoot } };
   } catch (error) {
     return { ok: false, status: String(error?.message || error) === 'agent_id_exists' ? 409 : 400, error: String(error?.message || error) };
@@ -699,6 +711,7 @@ async function agentProfileDocuments(agentId, body = null) {
   try {
     if (body === null) return { ok: true, ...await store.readWithGlobalProfile(agentId) };
     const result = await store.replaceWithGlobalProfile(agentId, body.documents, body.globalProfile);
+    postgresApplication.stores.innerSelf.wake();
     return { ok: true, ...result };
   } catch (error) {
     const message = String(error?.message || error);
@@ -1049,7 +1062,7 @@ function boundedInteger(value, { fallback = 100, min = 1, max = 500 } = {}) {
   return Math.max(min, Math.min(max, Math.floor(number)));
 }
 
-async function listSessions({ rootDir, rootDirs = null, agentId = null, includeArchived = false, query = '', updatedSince = null, summaryFields = null, limit = null } = {}) {
+async function listSessions({ rootDir, rootDirs = null, agentId = null, includeArchived = false, query = '', updatedSince = null, summaryFields = null, sessionIds = null, omitCounts = false, limit = null } = {}) {
   const resolvedLimit = limit == null ? null : Number(limit);
   if (resolvedLimit !== null && (!Number.isSafeInteger(resolvedLimit) || resolvedLimit < 1)) throw new RangeError('session_list_limit_invalid');
   if (!agentId) throw Object.assign(new Error('agent_id_required'), { statusCode: 400 });
@@ -1059,15 +1072,28 @@ async function listSessions({ rootDir, rootDirs = null, agentId = null, includeA
   // final comparison for legacy cursors and sub-millisecond database values.
   const cursor = since && /^\d{4}-/.test(since) && !since.startsWith('0000-') && new Date(since).toISOString() === since ? since : null;
   const store = postgresApplication.stores.conversations;
-  const options = { agentId, includeArchived, updatedSince: cursor, summaryFields };
+  const options = { agentId, includeArchived, updatedSince: cursor, summaryFields, sessionIds, omitCounts, candidateLimit: resolvedLimit };
+  const needle = String(query || '').toLowerCase();
   let rows = await store.listSessions(options);
-  // No changes is not an empty agent. Avoid the provisioning lock on idle polls.
-  if (!rows.length && (!cursor || !(await store.hasSessions({ agentId })))) {
+  // Filtered misses are not evidence that the default session needs repair.
+  if (!rows.length && !sessionIds && (!cursor || !(await store.hasSessions({ agentId })))) {
     await agentsStore().ensureInitialSession(agentId);
-    // A concurrent request may have repaired the scope first.
     rows = await store.listSessions(options);
   }
-  return rows.filter((item) => !isInternalContextSession(item)).filter((item) => !query || JSON.stringify(item).toLowerCase().includes(String(query).toLowerCase())).filter((item) => !since || String(item.updatedAt || "") > since).slice(0, resolvedLimit ?? undefined).map((item) => ({ ...item, agentId, id: item.sessionId }));
+  // Never truncate before visibility, legacy cursor and full-record search checks.
+  // Re-read a wider prefix rather than splicing pages from different snapshots.
+  for (;;) {
+    const visible = [];
+    for (const item of rows) {
+      if (isInternalContextSession(item) || (since && !(String(item.updatedAt || '') > since))) continue;
+      if (needle && !JSON.stringify(item).toLowerCase().includes(needle)) continue;
+      visible.push({ ...item, agentId, id: item.sessionId });
+      if (visible.length === resolvedLimit) return visible;
+    }
+    if (options.candidateLimit == null || rows.length < options.candidateLimit) return visible;
+    options.candidateLimit = Math.min(Number.MAX_SAFE_INTEGER, options.candidateLimit * 2);
+    rows = await store.listSessions(options);
+  }
 }
 
 function runtimeTraceRoot(runtime, sessionId = 'default', agentId = runtime.runtimeState.agentId) {
@@ -1164,7 +1190,7 @@ async function runtimeStatus(agentId = null) {
       state: { sourceRoot: runtime.runtimeState.sourceRoot, workspaceRoot: runtime.runtimeState.workspaceRoot, agentWorkspaceRoot: agentRuntime?.agentWorkspaceRoot ?? null, agentDataRoot: agentRuntime?.agentDataRoot ?? null, dataRoot: agentRuntime?.agentDataRoot ?? null },
       ui: { host, port, authEnabled: runtime.ui.authEnabled, authMode: runtime.ui.authMode, authSource: runtime.ui.authSource },
       memory: { configured: false, owner: 'local_session_and_mcp' },
-      model: selectedRuntime.modelConfig ? { configured: Boolean(selectedRuntime.modelConfig.model), selectionRequired: !selectedRuntime.modelConfig.model, provider: selectedRuntime.modelConfig.provider, providerName: selectedRuntime.modelConfig.providerName || selectedRuntime.modelConfig.provider, api: selectedRuntime.modelConfig.api, baseUrl: selectedRuntime.modelConfig.baseUrl, model: selectedRuntime.modelConfig.model, selectedProfile: selectedRuntime.modelConfig.selectedProfile || null, profiles: selectedRuntime.modelConfig.availableProfiles || [], hasApiKey: selectedRuntime.modelConfig.hasApiKey ?? Boolean(selectedRuntime.modelConfig.apiKey), reasoningEffort: selectedRuntime.modelConfig.reasoningEffort ?? selectedRuntime.modelConfig.extra?.reasoning?.effort ?? 'off', thinkingMode: selectedRuntime.modelConfig.thinkingMode ?? null, temperature: selectedRuntime.modelConfig.temperature ?? 0.2, thinkingModes: selectedRuntime.modelConfig.availableModels?.find(m => m.id === selectedRuntime.modelConfig.model)?.thinkingModes, thinkingEfforts: selectedRuntime.modelConfig.availableModels?.find(m => m.id === selectedRuntime.modelConfig.model)?.thinkingEfforts, reasoningEfforts: selectedRuntime.modelConfig.reasoningEfforts || ['off', 'minimal', 'low', 'medium', 'high'], contextWindow: selectedRuntime.modelConfig.contextWindow || null, contextTokens: selectedRuntime.modelConfig.contextTokens || null, selectionSource: selectedRuntime.modelConfig.selectionSource || null, agentId: agentRuntime?.agentId || null } : { configured: false, selectionRequired: true, selectedProfile: null, profiles: [], reasoningEfforts: ['off', 'minimal', 'low', 'medium', 'high'], contextWindow: null, contextTokens: null },
+      model: selectedRuntime.modelConfig ? { configured: Boolean(selectedRuntime.modelConfig.model), selectionRequired: !selectedRuntime.modelConfig.model, provider: selectedRuntime.modelConfig.provider, providerName: selectedRuntime.modelConfig.providerName || selectedRuntime.modelConfig.provider, api: selectedRuntime.modelConfig.api, baseUrl: selectedRuntime.modelConfig.baseUrl, model: selectedRuntime.modelConfig.model, selectedProfile: selectedRuntime.modelConfig.selectedProfile || null, profiles: selectedRuntime.modelConfig.availableProfiles || [], hasApiKey: selectedRuntime.modelConfig.hasApiKey ?? Boolean(selectedRuntime.modelConfig.apiKey), reasoningEffort: selectedRuntime.modelConfig.reasoningEffort ?? selectedRuntime.modelConfig.extra?.reasoning?.effort ?? 'off', thinkingMode: selectedRuntime.modelConfig.thinkingMode ?? null, ...(selectedRuntime.modelConfig.api === 'antigravity' ? {} : { temperature: selectedRuntime.modelConfig.temperature ?? 0.2 }), thinkingModes: selectedRuntime.modelConfig.availableModels?.find(m => m.id === selectedRuntime.modelConfig.model)?.thinkingModes, thinkingEfforts: selectedRuntime.modelConfig.availableModels?.find(m => m.id === selectedRuntime.modelConfig.model)?.thinkingEfforts, reasoningEfforts: selectedRuntime.modelConfig.reasoningEfforts || ['off', 'minimal', 'low', 'medium', 'high'], contextWindow: selectedRuntime.modelConfig.contextWindow || null, contextTokens: selectedRuntime.modelConfig.contextTokens || null, selectionSource: selectedRuntime.modelConfig.selectionSource || null, agentId: agentRuntime?.agentId || null } : { configured: false, selectionRequired: true, selectedProfile: null, profiles: [], reasoningEfforts: ['off', 'minimal', 'low', 'medium', 'high'], contextWindow: null, contextTokens: null },
       policy: runtimePolicyStatus(runtime),
       retention: runtime.retention,
       traces,
@@ -1655,7 +1681,7 @@ const skillApi = {
 };
 import { createSqlReportingRoutes } from './ui/sql-reporting-routes.mjs';
 const sqlReportingRoute = createSqlReportingRoutes({ pool: postgresApplication.pool, runtimeRoot, readJsonBody, sendJson });
-const settingsRoute = createSettingsRoutes({ privacyMetadata: postgresApplication.stores.metadata, antigravityOAuth: createAntigravityOAuth({ dataRoot: runtimeRoot, credentialStore: modelsStore() }), globalProfileDocuments, timezoneSettings: async () => ({ ok: true, timezone: await operatorTimezone(postgresApplication.stores.metadata) }), saveTimezoneSettings: (body) => saveOperatorTimezone(postgresApplication.stores.metadata, body), ...skillApi, readJsonBody, sendJson, modelConnections, claudeCliCredentialStatus, importClaudeCliCredential, startOpenAiOAuthLoginApi, openAiOAuthLoginStatus, submitOpenAiOAuthLoginApi, cancelOpenAiOAuthLoginApi, startClaudeCodeLoginApi, claudeCodeLoginStatus, submitClaudeCodeLoginApi, cancelClaudeCodeLoginApi, importClaudeCodeLoginApi, mcpConnections, discoverMcpConnection, diagnoseMcpConnection, saveMcpConnection, removeMcpConnection, agentMcpTools, saveAgentMcpTools, agentModelSelection, saveAgentModelSelection, resetAgentModelSelection, agentMinionModelSelection, saveAgentMinionModelSelection, agentMinionSettings, saveAgentMinionSettings, globalMinionSettings, saveGlobalMinionSettings, minionProfiles, createMinionProfile, updateMinionProfile, archiveSummaryModelSelection: async (agentId) => ({ ok: true, selection: await archiveSummarySelection((await resolveAgentRuntime(agentId)).agentId) }), saveArchiveSummaryModelSelection, discoverModelConnection, saveModelConnection, removeModelConnection: async (id) => await modelsStore().remove(id), completeSetupOperation: async body => { try { return await completeSetupOperation({ pool: postgresApplication.pool, encryptionKey: modelsStore().key, body }); } catch (error) { return { ok: false, status: error.message === 'setup_operation_conflict' || error.message === 'agent_id_exists' ? 409 : 400, error: error.message }; } }, setupStatus: async () => postgresApplication.stores.setupState.readStatus(), completeSetup: async () => postgresApplication.stores.setupState.completeSetup() });
+const settingsRoute = createSettingsRoutes({ privacyMetadata: postgresApplication.stores.metadata, antigravityOAuth: createAntigravityOAuth({ dataRoot: runtimeRoot, credentialStore: modelsStore() }), globalProfileDocuments, timezoneSettings: async () => ({ ok: true, timezone: await operatorTimezone(postgresApplication.stores.metadata) }), saveTimezoneSettings: (body) => saveOperatorTimezone(postgresApplication.stores.metadata, body), ...skillApi, readJsonBody, sendJson, modelConnections, claudeCliCredentialStatus, importClaudeCliCredential, startOpenAiOAuthLoginApi, openAiOAuthLoginStatus, submitOpenAiOAuthLoginApi, cancelOpenAiOAuthLoginApi, startClaudeCodeLoginApi, claudeCodeLoginStatus, submitClaudeCodeLoginApi, cancelClaudeCodeLoginApi, importClaudeCodeLoginApi, mcpConnections, discoverMcpConnection, diagnoseMcpConnection, saveMcpConnection, removeMcpConnection, agentMcpTools, saveAgentMcpTools, toolReasoningSettings, saveToolReasoningSettings, agentModelSelection, saveAgentModelSelection, resetAgentModelSelection, agentMinionModelSelection, saveAgentMinionModelSelection, agentMinionSettings, saveAgentMinionSettings, globalMinionSettings, saveGlobalMinionSettings, minionProfiles, createMinionProfile, updateMinionProfile, archiveSummaryModelSelection: async (agentId) => ({ ok: true, selection: await archiveSummarySelection((await resolveAgentRuntime(agentId)).agentId) }), saveArchiveSummaryModelSelection, discoverModelConnection, saveModelConnection, removeModelConnection: async (id) => await modelsStore().remove(id), completeSetupOperation: async body => { try { return await completeSetupOperation({ pool: postgresApplication.pool, encryptionKey: modelsStore().key, body }); } catch (error) { return { ok: false, status: error.message === 'setup_operation_conflict' || error.message === 'agent_id_exists' ? 409 : 400, error: error.message }; } }, setupStatus: async () => postgresApplication.stores.setupState.readStatus(), completeSetup: async () => postgresApplication.stores.setupState.completeSetup() });
 const modReferenceImageRoute = createModReferenceImageContentRoute({ store: () => postgresApplication.stores.referenceImages, sendJson });
 const agentReferenceImageRoute = createAgentReferenceImageRoutes({ store: () => postgresApplication.stores.referenceImages, readJsonBody, sendJson });
 const operatorReferenceImageRoute = createOperatorReferenceImageRoutes({ store: () => postgresApplication.stores.referenceImages, readJsonBody, sendJson });
@@ -1954,6 +1980,8 @@ async function handleRequest(req, res) {
     diagnosticsAuthorized = true;
     const dispatch = async () => {
       if (await agentHistoryRoute({req,res,url,internal,pool:postgresApplication.pool,sendJson,readJsonBody})) return;
+      if (await memoryEraRoute({ req, res, url, internal, service: postgresApplication.stores.memoryEras, sendJson, readJsonBody })) return;
+      if (await innerSelfRoute({ req, res, url, internal, service: postgresApplication.stores.innerSelf, sendJson, readJsonBody })) return;
     if (await mcpAppRoute({ req, res, url, authority, internal })) return;
     if (url.pathname.startsWith('/api/models/anthropic/reset-') && !canAdministerCore(req, internal)) return sendJson(res, 403, {ok:false,error:'boss_authorization_required'});
     if (await completionEventRoute({ req, res, url, internal })) return;
@@ -2255,6 +2283,7 @@ server.listen(port, host, () => {
   await postgresApplication.stores.dreamCycles.reconcileInterrupted();
   if (shuttingDown) return;
   if (backgroundSchedulersEnabled()) {
+    postgresApplication.stores.innerSelf.start();
     void skillGitSync.start().catch(error => serverLogger.event('skill_sync_startup_failed',{ error }, { level: 'warn', component: 'skills' }));
     await postgresApplication.stores.scheduledJobs.markMissedSchedules({ at: startedAt });
     if (shuttingDown) return;

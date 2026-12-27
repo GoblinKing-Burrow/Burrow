@@ -2,7 +2,7 @@ import { createEvidenceReplay } from './retained-tool-evidence.mjs';
 import { groupSessionId } from './group-session-id.mjs';
 import { checkoutRoute, openTaskCheckout } from './task-checkout.mjs';
 import { startPersistent } from './persistent-turn.mjs';
-import { conversationRuntimeArgs } from './conversation-settings.mjs';
+import { conversationRuntimeSelection } from './conversation-settings.mjs';
 import { groupConversationAuthority } from './group-conversation-context.mjs';
 import { restoreSubagentExecutionDestination } from './subagent-session.mjs';
 import { createWorkflowFollowThroughProgress } from './workflow-follow-through-progress.mjs';
@@ -133,7 +133,13 @@ async function admitGroupRuntimeTurn(options) {
   return { ...options, groupChannelContext };
 }
 
-export async function runAskChat(options = {}) {
+export async function runAskChat(input = {}) {
+  const eras = input.stores?.memoryEras;
+  const run = () => runAskChatInEra(input);
+  return eras ? eras.during(input.agentRuntime?.agentId || resolveRuntimeStateConfig(input).agentId, run) : run();
+}
+
+async function runAskChatInEra(options = {}) {
   if (options.groupChannelContext) assertTrustedGroupChannelContext(options.groupChannelContext);
   if (options.agentRuntime) requireAgentId(options.agentRuntime.agentId);
   const feed = options.stores?.agentRuns;
@@ -289,9 +295,9 @@ async function runAskChatUnserialized({
   normalizedArgs.abort_signal?.throwIfAborted();
   delete normalizedArgs.conversationPersistent;
   const agentId = requireAgentId(agentRuntime ? agentRuntime.agentId : resolveRuntimeStateConfig({ rootDir, args: normalizedArgs }).agentId);
-  const scopedModelArgs = await conversationRuntimeArgs({ stores, args: { ...normalizedArgs, agent_id: agentId }, agentId,
+  const { args: scopedModelArgs, agentChat } = await conversationRuntimeSelection({ stores, args: { ...normalizedArgs, agent_id: agentId }, agentId,
     sessionId: sessionId || normalizedArgs.session_id || normalizedArgs.run_id || 'default', groupChannelContext });
-  const runtimeConfig = await loadRuntimeConfig({ rootDir, args: scopedModelArgs, stores });
+  const runtimeConfig = await loadRuntimeConfig({ rootDir, args: scopedModelArgs, stores, agentChat });
   const { defaults, modelConfig, executionBoundaries, runtimeState: loadedRuntimeState, skillsConfig } = runtimeConfig
   const agentContextConfig = agentRuntime?.contextConfig || agentRuntime?.agent?.contextConfig || {};
   const runtimeState = agentRuntime ? {
@@ -438,6 +444,7 @@ async function runAskChatUnserialized({
     : completionEvent ? 'workflow-event' : chatInput ? 'queue_next'
       : runSource || turnSource || command || 'chat';
   const recoveryTurn = turnSourceName === 'recovery';
+  const { broadcast, ...inputMetadata } = chatInput ?? {};
   const operatorTurn = isOperatorRuntimeTurn({ source: turnSourceName, incomingAgentMessage, externalTurnMetadata, completionEvent, groupChannelContext });
   const continuityAuthority = postgresContinuity({ store: stores.conversations, agentId: runtimeState.agentId });
   const continuity = await continuityAuthority.claim({
@@ -724,8 +731,16 @@ async function runAskChatUnserialized({
   // Never reclaim active or deferred work on the strength of a transport boundary.
   const evidenceReplay = groupConversation || priorSession.metadata?.forkedFrom || contextBoundary || recoveryTurn || followThrough || workflowFollowThrough || completionEvent || modAgent
     ? null : createEvidenceReplay(executionContext, { ownedSnapshot: true });
+  // Finish pending orientation before the first normal model turn, even
+  // for a headless runtime with no background scheduler. Inspection is read-only.
+  if (!modAgent && minionDepth.depth === 0 && agentRuntime?.agentId === agentId && modelConfig?.model && !normalizedArgs.no_call_model) {
+    normalizedArgs.abort_signal?.throwIfAborted();
+    await stores.innerSelf?.ensure(agentId);
+  }
   const preparedContext = await prepareContextForTurn({
     evidenceReplay,
+    // Initial room preparation only; continuation refreshes share the cached prefix.
+    workingHistoryCheckpoint: Boolean(groupConversation),
     conversation: groupConversation,
     rootDir: sessionRoot,
     dataRoot: sessionRoot,
@@ -791,7 +806,8 @@ async function runAskChatUnserialized({
         ...(turnSource ? { source: turnSource } : {}),
         ...(completionEvent ? { completionEvent } : {}),
         ...(taskWorkflowWait ? { taskWorkflowWait } : {}),
-        ...(chatInput ? { chatInput } : {}),
+        ...(chatInput ? { chatInput: inputMetadata } : {}),
+        ...(operatorTurn && broadcast ? { broadcast } : {}),
         ...(externalTurnMetadata ? { externalTurn: { ownerModId: externalTurnMetadata.ownerModId, externalTurnId: externalTurnMetadata.externalTurnId } } : {}),
         ...(earlyContinuationPlan ? { continuationPlan: earlyContinuationPlan } : {}),
       },
@@ -807,7 +823,7 @@ async function runAskChatUnserialized({
   const modelTask = message;
   let promptContext;
   try {
-    promptContext = await prepareRuntimePromptContext({ evidenceReplay, shouldCallModel, externalOwner: externalTurnMetadata?.ownerModId, rootDir, sessionRoot, resolvedSessionId, preparedContext, runtimeState, runtimeConfig, agentRuntime, stores, route, ambientWorkingContext, structuredSubagents, extraEyesReview, dreamPreload, childEvidence, sessionRecall, runEvidence, albdruckRecall, groupChannelContext, groupConversation, promptAttachments, attachmentManifest, modelTask, logger, modelConfig, executionContext, modAgentContext, sharedModContext: await sharedContinuation.admit(sharedModContext), incomingAgentMessage, operatorTurn: operatorTurn && !decisionTask, currentSpeaker: turnSourceName === 'scheduled' ? 'scheduler' : null, chatReply, recoveryManifest: recoveryTurn ? continuity.recoveryManifest : null, signal: normalizedArgs.abort_signal, temporalContext: { turnStartedAt, lastOperatorMessageAt, timezone: await operatorTimezone(stores.metadata) } });
+    promptContext = await prepareRuntimePromptContext({ evidenceReplay, shouldCallModel, externalOwner: externalTurnMetadata?.ownerModId, rootDir, sessionRoot, resolvedSessionId, preparedContext, runtimeState, runtimeConfig, agentRuntime, stores, route, ambientWorkingContext, structuredSubagents, extraEyesReview, dreamPreload, childEvidence, sessionRecall, runEvidence, albdruckRecall, groupChannelContext, groupConversation, promptAttachments, attachmentManifest, modelTask, logger, modelConfig, executionContext, modAgentContext, sharedModContext: await sharedContinuation.admit(sharedModContext), incomingAgentMessage, operatorTurn: operatorTurn && !decisionTask, broadcast, currentSpeaker: turnSourceName === 'scheduled' ? 'scheduler' : null, chatReply, recoveryManifest: recoveryTurn ? continuity.recoveryManifest : null, signal: normalizedArgs.abort_signal, temporalContext: { turnStartedAt, lastOperatorMessageAt, timezone: await operatorTimezone(stores.metadata) } });
   } catch (error) {
     // Context preparation can reject before returning its final inspection.
     // Route that exact budget failure through the same durable blocked owner,
@@ -848,7 +864,10 @@ async function runAskChatUnserialized({
   }
 
   if (modAgent) assertOwnerStillCurrent();
-  const modelExecution = await runRuntimeModelExecution({ continuityAuthority, runtimeTurn, prompt, message, shouldCallModel, modelConfig, persistentTurn, logger, resolvedWorkingRoot, rootDir, dataRoot, resolvedSessionId, conversationId, runtimeConfig, executionPolicy, executionContext, normalizedArgs, attachments: turnAttachments, sessionRoot, resolvedRunId, continuity, initialWorkingContext, onTextDelta: onModelTextDelta, onThoughtDelta: onModelThoughtDelta, onContextUsage: onModelContextUsage, command, json, beforeProviderAttempt: modAgent ? assertOwnerStillCurrent : null });
+  // Only runtime-owned continuation records can link effort across turns.
+  const reasoningParentRunId = workflowFollowThrough?.source?.executionRunId ?? workflowFollowThrough?.source?.runId
+    ?? taskWorkflowWait?.source?.runId ?? followThrough?.originRunId ?? (recoveryTurn ? continuity.recoveryManifest?.runId : null);
+  const modelExecution = await runRuntimeModelExecution({ reasoningParentRunId, continuityAuthority, runtimeTurn, prompt, message, shouldCallModel, modelConfig, persistentTurn, logger, resolvedWorkingRoot, rootDir, dataRoot, resolvedSessionId, conversationId, runtimeConfig, executionPolicy, executionContext, normalizedArgs, attachments: turnAttachments, sessionRoot, resolvedRunId, continuity, initialWorkingContext, onTextDelta: onModelTextDelta, onThoughtDelta: onModelThoughtDelta, onContextUsage: onModelContextUsage, command, json, beforeProviderAttempt: modAgent ? assertOwnerStillCurrent : null });
   if (persistentTurn) {
     persistentTurn.close();
     await logger.event('persistent-finished',{...persistentTurn.snapshot(),reason:modelExecution.superseded?'superseded':modelExecution.modelTurn?.budgetExhausted?'time_budget_exhausted':persistentTurn.signal.aborted?'cancelled':modelExecution.modelTurn?.model?.ok?'completed':'failed'});

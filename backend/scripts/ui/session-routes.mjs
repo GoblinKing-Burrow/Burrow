@@ -1,3 +1,5 @@
+import { isRoomSession } from '../../src/conversation-settings.mjs';
+import { coreApiCaller } from '../../src/core-api-dispatch.mjs';
 import { activeModAgentProvider, assertModAgentAvailable, hasActiveAgentOwner } from '../../src/mod-agent-runtime.mjs';
 import { parseReference } from '../../src/shared-reference.mjs';
 import { operatorReference } from '../../src/reference-read.mjs';
@@ -10,10 +12,11 @@ const sessionListFields = [
   'createdAt', 'updatedAt', 'archived', 'turnCount', 'chatTurnCount',
   'parentSessionId', 'ownerTaskId', 'completedAt', 'kind', 'retentionDays', 'archivedAt',
 ];
+const inventoryFields = sessionListFields.filter(key => key !== 'turnCount' && key !== 'chatTurnCount');
 const nestedListFields = ['kind', 'retentionDays', 'archivedAt'];
-function sessionListSummary(session) {
+function sessionListSummary(session, fields) {
   const summary = {};
-  for (const field of sessionListFields) {
+  for (const field of fields) {
     if (Object.hasOwn(session, field)) summary[field] = session[field];
   }
   if (session.metadata && typeof session.metadata === 'object') {
@@ -108,6 +111,16 @@ export function createSessionRoutes({
     }
   }
   return async function handleSessionRoute({ req, res, url } = {}) {
+    const viewer=coreApiCaller(req)?.caller?.agentId;
+    // Participant summaries belong to their owner's era. Even a privileged
+    // agent-bound search must use the scoped reader for shared dialogue.
+    const scoped=async()=>viewer && (await conversationStore.eraRanges?.(viewer)) != null;
+    const hiddenLane=async(agentId,sessionId)=>['@group-channel','group-channel'].includes(agentId) ||
+      isRoomSession({stores:{conversations:conversationStore},agentId,sessionId:sessionId||'default',rootDir:runtimeDataRoot});
+    async function guardLane(agentId,sessionId) {
+      if (!await scoped() || !await hiddenLane(agentId,sessionId)) return false;
+      sendJson(res,403,{ok:false,error:'use_scoped_room_reader'}); return true;
+    }
     let owner;
     try {
     if (req.method === 'GET' && (url.pathname.startsWith('/api/archive/') || url.pathname === '/api/references')) owner = requestReadOwner(req, res, { timeoutMs: archiveReadTimeoutMs });
@@ -119,7 +132,7 @@ export function createSessionRoutes({
       if (!['message', 'group', 'forge'].includes(ref?.kind)) {
         sendJson(res, 400, { ok: false, error: 'reference_invalid' }); return true;
       }
-      const record = await operatorReference(ref, { conversations: conversationStore, forge,
+      const record = await operatorReference(ref, { viewerAgentId:coreApiCaller(req)?.caller?.agentId, conversations: conversationStore, forge,
         rootDir: await runtimeDataRoot(), resolveAgentRuntime: resolveArchiveAgentRuntime, ...readOptions }).catch(error => {
         if (readOptions.signal?.aborted || error?.code === 'archive_query_timeout') throw error;
         return null;
@@ -130,6 +143,7 @@ export function createSessionRoutes({
     if (req.method === 'GET' && url.pathname === '/api/session/context') {
       const sessionId = url.searchParams.get('sessionId') || 'default';
       const agentRuntime = await resolveAgentRuntime(url.searchParams.get('agentId'));
+      if (await guardLane(agentRuntime.agentId,sessionId)) return true;
       const runtime = await runtimeConfig(agentRuntime.agentId);
       const limits = activeConversationLimits({ modelConfig: runtime.modelConfig, contextConfig: runtime.contextConfig });
       sendJson(res, 200, { ok: true, context: await inspectSessionContext({ conversationStore, agentId: agentRuntime.agentId, rootDir: projectRoot, dataRoot: agentRuntime.agentWorkspaceRoot, sessionId, limits, contextWindow: runtime.modelConfig?.contextWindow, contextTokens: runtime.modelConfig?.contextTokens }) });
@@ -138,6 +152,7 @@ export function createSessionRoutes({
     if (req.method === 'GET' && url.pathname === '/api/session/context-status') {
       const sessionId = url.searchParams.get('sessionId') || 'default';
       const agentRuntime = await resolveAgentRuntime(url.searchParams.get('agentId'));
+      if (await guardLane(agentRuntime.agentId,sessionId)) return true;
       const runtime = await runtimeConfig(agentRuntime.agentId);
       const active = [...activeChatRuns.values()].find((run) => run.agentId === agentRuntime.agentId && run.sessionId === sessionId && !run.controller.signal.aborted) || null;
       const limits = activeConversationLimits({ modelConfig: runtime.modelConfig, contextConfig: runtime.contextConfig });
@@ -156,6 +171,7 @@ export function createSessionRoutes({
       const scope = url.searchParams.get('scope') || (agentId || sessionId || sourceId ? 'session' : 'burrow');
       if (scope === 'session') {
         const agentRuntime = await resolveAgentRuntime(agentId);
+        if (await guardLane(agentRuntime.agentId, sessionId)) return true;
         sendJson(res, 200, await searchSessionEvidence({ conversationStore, agentId: agentRuntime.agentId, rootDir: agentRuntime.agentWorkspaceRoot, sessionId: sessionId || 'default', query, role, sourceId, since, until, limit }));
         return true;
       }
@@ -164,12 +180,13 @@ export function createSessionRoutes({
         const context = agentRuntimeContext({ runtimeState: runtime.runtimeState, agent });
         return { agentId: agent.id, agentName: agent.name, rootDir: context.agentWorkspaceRoot, dataRoot: context.agentDataRoot };
       });
-      sendJson(res, 200, await searchBurrowSessionEvidence({ conversationStore, agents, query, role, since, until, limit, includeArchived: url.searchParams.get('archived') !== 'false' }));
+      sendJson(res, 200, await searchBurrowSessionEvidence({ conversationStore, agents, excludeSession: await scoped() ? hiddenLane : null, query, role, since, until, limit, includeArchived: url.searchParams.get('archived') !== 'false' }));
       return true;
     }
     if (req.method === 'GET' && url.pathname === '/api/context') {
       const sessionId = url.searchParams.get('sessionId') || 'default';
       const agentRuntime = await resolveAgentRuntime(url.searchParams.get('agentId'));
+      if (await guardLane(agentRuntime.agentId,sessionId)) return true;
       const runtime = await runtimeConfig(agentRuntime.agentId);
       const limits = activeConversationLimits({ modelConfig: runtime.modelConfig, contextConfig: runtime.contextConfig });
       sendJson(res, 200, { ok: true, context: await inspectSessionContext({ conversationStore, agentId: agentRuntime.agentId, rootDir: projectRoot, dataRoot: agentRuntime.agentWorkspaceRoot, sessionId, limits, contextWindow: runtime.modelConfig?.contextWindow, contextTokens: runtime.modelConfig?.contextTokens }) });
@@ -245,6 +262,7 @@ export function createSessionRoutes({
         throw new Error('archive_cursor_invalid');
       }
       const run = await archiveRunDetail({ ...readOptions, agentRuntime, runId, sessionId, ...(cursor ? { cursor } : {}) });
+      if (run && await guardLane(run.agentId||agentId,run.sessionId||sessionId)) return true;
       sendJson(res, run ? 200 : 404, run ? { ok: true, run } : { ok: false, error: 'archive_run_not_found' });
       return true;
     }
@@ -258,6 +276,7 @@ export function createSessionRoutes({
       catch { parts = []; }
       const [agentId, sessionId] = parts;
       if (!agentId || !sessionId || parts.length !== 2) { sendJson(res, 400, { ok: false, error: 'archive_session_target_required' }); return true; }
+      if (await guardLane(agentId,sessionId)) return true;
       const detail = await archiveSessionDetail(agentId, sessionId, { ...readOptions, limit: url.searchParams.get('limit') ?? 100, before: url.searchParams.get('before'), from: url.searchParams.get('from'), to: url.searchParams.get('to') });
       sendJson(res, detail ? 200 : 404, detail ? { ok: true, ...detail } : { ok: false, error: 'not_found' });
       return true;
@@ -271,13 +290,19 @@ export function createSessionRoutes({
     if (req.method === 'GET' && url.pathname === '/api/sessions') {
       const agentId = url.searchParams.get('agentId');
       const options = { includeArchived: url.searchParams.get('archived') === 'true', query: url.searchParams.get('q') || '', updatedSince: url.searchParams.get('updatedSince'), limit: url.searchParams.get('limit') };
+      const ids = url.searchParams.getAll('sessionId');
+      if (ids.length) options.sessionIds = ids;
+      const inventory = url.searchParams.get('summaryOnly') === 'true';
+      const fields = inventory ? inventoryFields : sessionListFields;
+      const summarize = session => sessionListSummary(session, fields);
+      if (inventory && !options.query) options.omitCounts = true;
       // Free-text search still needs the complete record, including continuity.
-      if (!options.query) options.summaryFields = { top: sessionListFields, nested: nestedListFields };
+      if (!options.query) options.summaryFields = { top: fields, nested: nestedListFields };
       if (agentId) {
         const agent = await resolveAgentRuntime(agentId);
         const sessions = await listSessions({ rootDir: agent.agentWorkspaceRoot, agentId: agent.agentId, ...options });
         assertModAgentAvailable(agent.agent);
-        sendJson(res, 200, { ok: true, sessions: sessions.map(sessionListSummary) });
+        sendJson(res, 200, { ok: true, sessions: sessions.map(summarize) });
         return true;
       }
       const agents = (await agentsStore().list({ includeDisabled: false })).filter(hasActiveAgentOwner);
@@ -297,7 +322,7 @@ export function createSessionRoutes({
       const sessions = batches.flatMap(batch =>
         batch && (!batch.owner || activeModAgentProvider(batch.agent) === batch.owner) ? batch.rows : []
       ).sort((left, right) => String(right.updatedAt || '').localeCompare(String(left.updatedAt || ''))).slice(0, options.limit == null ? undefined : Number(options.limit));
-      sendJson(res, 200, { ok: true, sessions: sessions.map(sessionListSummary) });
+      sendJson(res, 200, { ok: true, sessions: sessions.map(summarize) });
       return true;
     }
     if (req.method === 'POST' && url.pathname === '/api/sessions/reset-defaults') {
@@ -323,6 +348,7 @@ export function createSessionRoutes({
       const sessionId = parts[0]; const action = parts[1] || null; const agentId = url.searchParams.get('agentId');
       const agentRuntime = await resolveAgentRuntime(agentId);
       const resolvedAgentId = agentRuntime.agentId;
+      if (await guardLane(resolvedAgentId,sessionId)) return true;
       const rootDir = await runtimeSessionRoot(sessionId, resolvedAgentId);
       if (req.method === 'GET' && action === 'authority' && parts[2] === 'latest') { sendJson(res, 200, { ok: true, ...(await latestAuthorityExplanationForSession({ conversationStore, agentId: resolvedAgentId, rootDir, sessionId })) }); return true; }
       if (req.method === 'GET' && action === 'authority' && !parts[2]) { sendJson(res, 200, { ok: true, ...(await listAuthorityExplanationsForSession({ conversationStore, agentId: resolvedAgentId, rootDir, sessionId, limit: url.searchParams.get('limit') || 20 })) }); return true; }

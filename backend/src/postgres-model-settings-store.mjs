@@ -1,4 +1,5 @@
 import { withPostgresChangeTransaction } from './postgres-change-actor.mjs';
+import { requireAntigravityChatModel } from './antigravity-model-selection.mjs';
 import { antigravityApi, ANTIGRAVITY_RUNNER_ONLY } from './antigravity-api.mjs';
 import { discoverAntigravityModels } from './antigravity-catalog.mjs';
 import { parseAntigravityCredential } from './antigravity-credential.mjs';
@@ -9,6 +10,7 @@ import { normalizePostgresPool } from './postgres-foundation.mjs';
 import { randomUUID } from 'node:crypto';
 import { closePostgresPool, withPostgresTransaction } from './postgres-foundation.mjs';
 import { decrypt, encrypt } from './model-secret-codec.mjs';
+import { validateToolReasoningOverride } from './tool-reasoning-settings.mjs';
 import { assertConnection, publicConnection, normalizeModels, mergeModelMetadata, normalizeReasoningEffort, normalizeTemperature, assertIdentity } from './model-settings-normalization.mjs';
 import { canonicalizeOauthConnection, normalizeAuth, mergeOpenAiOAuthTokens, secretPreview, refreshAnthropicOauth } from './model-settings-auth.mjs';
 import { isProviderPool, assertProviderPoolMembers, providerPoolModels } from './provider-pool-settings.mjs';
@@ -137,6 +139,15 @@ function waitForAuth(pending, signal) {
 }
 
 const json = (value, fallback = {}) => { try { return JSON.parse(value); } catch { return fallback; } };
+
+const selectionColumns = minion => `agent_id,connection_id,model_id,reasoning_effort,thinking_mode,temperature,updated_at${minion ? '' : ',auto_reasoning'}`;
+
+function publicSelection(row, minion, acp = false) {
+  if (!row) return null;
+  return { agentId: row.agent_id, connectionId: row.connection_id, model: row.model_id,
+    reasoningEffort: row.reasoning_effort, ...(minion ? {} : { autoReasoning: row.auto_reasoning }),
+    thinkingMode: row.thinking_mode, ...(acp ? {} : { temperature: Number(row.temperature) }), updatedAt: row.updated_at };
+}
 
 export class PostgresModelSettingsStore {
   constructor({ pool, key, ownsPool = false, clock = now, logger = null } = {}) {
@@ -466,24 +477,41 @@ export class PostgresModelSettingsStore {
     await this.saveSecret(client, id, AUTH, JSON.stringify(auth), stamp);
     await client.query(`INSERT INTO model_auth_previews(connection_id,value_json,updated_at) VALUES($1,$2,$3) ON CONFLICT(connection_id) DO UPDATE SET value_json=EXCLUDED.value_json,updated_at=EXCLUDED.updated_at`, [id, JSON.stringify(secretPreview(auth, provider)), stamp]);
   }
+  async toolReasoningEfforts() {
+    // Empty string is the private database key for native tools. Missing rows
+    // inherit policy, not a stored default or a tool grant.
+    const { rows } = await this.pool.query(`SELECT NULLIF(connection_id, '') AS "connectionId", tool_name AS "toolName", effort
+      FROM tool_reasoning_efforts ORDER BY connection_id COLLATE "C", tool_name COLLATE "C"`);
+    return rows;
+  }
+  async saveToolReasoningEffort(input) {
+    const { connectionId, toolName, effort } = validateToolReasoningOverride(input);
+    if (effort === null) {
+      await this.pool.query('DELETE FROM tool_reasoning_efforts WHERE connection_id=$1 AND tool_name=$2', [connectionId ?? '', toolName]);
+    } else {
+      await this.pool.query(`INSERT INTO tool_reasoning_efforts(connection_id,tool_name,effort) VALUES ($1,$2,$3)
+        ON CONFLICT(connection_id,tool_name) DO UPDATE SET effort=EXCLUDED.effort`, [connectionId ?? '', toolName, effort]);
+    }
+  }
   async modelSelection(agentId, { minion = false } = {}) {
     const agent = String(agentId ?? '').trim();
     if (!agent) throw new Error('agent_id_invalid');
     const table = minion ? 'agent_minion_model_selections' : 'agent_model_selections';
-    const result = await this.pool.query(`SELECT agent_id,connection_id,model_id,reasoning_effort,thinking_mode,temperature,updated_at FROM ${table} WHERE agent_id=$1`, [agent]);
-    const row = result.rows[0];
-    return row ? { agentId: row.agent_id, connectionId: row.connection_id, model: row.model_id, reasoningEffort: row.reasoning_effort, thinkingMode: row.thinking_mode, temperature: Number(row.temperature), updatedAt: row.updated_at } : null;
+    const result = await this.pool.query(`SELECT ${selectionColumns(minion)},
+      (SELECT api_type FROM model_connections WHERE id=s.connection_id) AS api_type FROM ${table} s WHERE agent_id=$1`, [agent]);
+    return publicSelection(result.rows[0], minion, result.rows[0]?.api_type === 'antigravity');
   }
   async clearModelSelection(agentId, { minion = false } = {}) {
     const agent = String(agentId ?? '').trim();
     if (!agent) throw new Error('agent_id_invalid');
     await this.pool.query(`DELETE FROM ${minion ? 'agent_minion_model_selections' : 'agent_model_selections'} WHERE agent_id=$1`, [agent]);
   }
-  async saveModelSelection({ agentId, connectionId, model, reasoningEffort = 'off', thinkingMode = undefined, temperature = undefined, minion = false } = {}) {
+  async saveModelSelection({ agentId, connectionId, model, reasoningEffort, autoReasoning, thinkingMode = undefined, temperature = undefined, minion = false } = {}) {
     const agent = String(agentId ?? '').trim();
     if (!agent) throw new Error('agent_id_invalid');
     const id = String(connectionId ?? '').trim();
     const modelId = String(model ?? '').trim();
+    if (!minion && autoReasoning !== undefined && typeof autoReasoning !== 'boolean') throw new Error('model_auto_reasoning_invalid');
     if (minion && !id && !modelId) {
       await this.pool.query('DELETE FROM agent_minion_model_selections WHERE agent_id=$1', [agent]);
       return null;
@@ -493,26 +521,39 @@ export class PostgresModelSettingsStore {
       if (!connectionRow.rows[0]) throw new Error('model_connection_not_found');
       const connectionResult = await client.query(this.selectSql('WHERE c.id=$1'), [id]);
       const connection = publicConnection(connectionResult.rows[0]);
-      if (antigravityApi(connection)) throw new Error(ANTIGRAVITY_RUNNER_ONLY);
+      const acp = antigravityApi(connection);
+      if (acp) {
+        if (minion) throw new Error(ANTIGRAVITY_RUNNER_ONLY);
+        const owner = await client.query('SELECT 1 FROM agents WHERE id=$1 AND mod_agent_json IS NULL FOR SHARE', [agent]);
+        if (!owner.rowCount) throw new Error('antigravity_native_agent_required');
+        requireAntigravityChatModel(connection, { connectionId, model, reasoningEffort, autoReasoning, thinkingMode, temperature });
+        // Effort variants belong to the CLI slug. Never carry Auto or manual
+        // controls across the switch; the legacy temperature column is NOT NULL.
+        reasoningEffort = 'off';
+        autoReasoning = false;
+        thinkingMode = null;
+      }
       const native = await client.query('SELECT metadata FROM model_catalog WHERE connection_id=$1 AND model_id=$2 AND available FOR SHARE', [id, modelId]);
       const enabled = native.rows[0]?.metadata?.selected !== false ? native.rows[0]?.metadata : null;
       if (!enabled) throw new Error('model_not_enabled_for_connection');
       if (isProviderPool(connection)) {
         if (!connection.pool?.enabled) throw new Error('provider_pool_disabled');
-      } else if (!await this.authWithClient(client, id, connection.provider)) throw new Error('model_connection_auth_required');
-      const effort = normalizeReasoningEffort(reasoningEffort);
+      } else if (!acp && !await this.authWithClient(client, id, connection.provider)) throw new Error('model_connection_auth_required');
       const table = minion ? 'agent_minion_model_selections' : 'agent_model_selections';
-      let priorResult = await client.query(`SELECT agent_id,connection_id,model_id,reasoning_effort,thinking_mode,temperature,updated_at FROM ${table} WHERE agent_id=$1 FOR UPDATE`, [agent]);
-      let prior = priorResult.rows[0];
+      const columns = selectionColumns(minion);
+      const priorSql = `SELECT ${columns} FROM ${table} WHERE agent_id=$1 FOR UPDATE`;
+      let prior = (await client.query(priorSql, [agent])).rows[0];
       if (!prior) {
         await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [`agent-model-selection:${agent}`]);
-        priorResult = await client.query(`SELECT agent_id,connection_id,model_id,reasoning_effort,thinking_mode,temperature,updated_at FROM ${table} WHERE agent_id=$1 FOR UPDATE`, [agent]);
-        prior = priorResult.rows[0];
+        prior = (await client.query(priorSql, [agent])).rows[0];
       }
-      // Omission is a patch only for the same connection/model; an explicit
+      // Omitted thinking mode is retained only for the same connection/model; an explicit
       // null intentionally restores legacy behavior, and 'default' is a real
       // provider-default selection, not an alias for null.
       const sameModel = prior?.connection_id === connection.id && prior?.model_id === modelId;
+      // Toggling Auto on the current selection must not erase its manual effort.
+      const effort = normalizeReasoningEffort(!minion && autoReasoning !== undefined && sameModel && reasoningEffort === undefined
+        ? prior.reasoning_effort : reasoningEffort);
       const selectedMode = normalizeAnthropicThinkingMode(thinkingMode === undefined
         ? (sameModel ? prior.thinking_mode : null) : thinkingMode);
       if (selectedMode !== null) {
@@ -523,13 +564,15 @@ export class PostgresModelSettingsStore {
         // Preserve the pre-existing validation contract for migrated/null rows.
         throw new Error('model_reasoning_effort_not_supported');
       }
-      const selectedTemperature = normalizeTemperature(temperature, prior ? Number(prior.temperature) : 0.2);
-      const stamp = this.clock();
-      const result = await client.query(`INSERT INTO ${table} (agent_id,connection_id,model_id,reasoning_effort,thinking_mode,temperature,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7)
-        ON CONFLICT(agent_id) DO UPDATE SET connection_id=EXCLUDED.connection_id,model_id=EXCLUDED.model_id,reasoning_effort=EXCLUDED.reasoning_effort,thinking_mode=EXCLUDED.thinking_mode,temperature=EXCLUDED.temperature,updated_at=EXCLUDED.updated_at
-        RETURNING agent_id,connection_id,model_id,reasoning_effort,thinking_mode,temperature,updated_at`, [agent, connection.id, modelId, effort, selectedMode, selectedTemperature, stamp]);
-      const row = result.rows[0];
-      return { agentId: row.agent_id, connectionId: row.connection_id, model: row.model_id, reasoningEffort: row.reasoning_effort, thinkingMode: row.thinking_mode, temperature: Number(row.temperature), updatedAt: row.updated_at };
+      const selectedTemperature = acp ? 0.2 : normalizeTemperature(temperature, prior ? Number(prior.temperature) : 0.2);
+      const values = [agent, connection.id, modelId, effort, selectedMode, selectedTemperature, this.clock()];
+      // Auto is per agent, not per model. Reuse the locked value across model
+      // switches unless the caller explicitly changes it. Minions have no column.
+      if (!minion) values.push(autoReasoning ?? prior?.auto_reasoning ?? false);
+      const result = await client.query(`INSERT INTO ${table} (${columns}) VALUES ($1,$2,$3,$4,$5,$6,$7${minion ? '' : ',$8'})
+        ON CONFLICT(agent_id) DO UPDATE SET connection_id=EXCLUDED.connection_id,model_id=EXCLUDED.model_id,reasoning_effort=EXCLUDED.reasoning_effort,thinking_mode=EXCLUDED.thinking_mode,temperature=EXCLUDED.temperature,updated_at=EXCLUDED.updated_at${minion ? '' : ',auto_reasoning=EXCLUDED.auto_reasoning'}
+        RETURNING ${columns}`, values);
+      return publicSelection(result.rows[0], minion, acp);
     });
   }
 

@@ -394,6 +394,20 @@ const profilesByAgent: Record<
   }
 > = {};
 let failNextProfileSave = new URLSearchParams(location.search).has('profile-save-error');
+let innerSelf = {
+  enabled: false,
+  revision: 'fixture',
+  questions: ['What makes you feel at home?'],
+  agents: agents.map(({ id, name }) => ({
+    id,
+    name,
+    enabled: true,
+    generation: id,
+    hasAnswers: true,
+    answered: 1,
+    failed: false,
+  })),
+};
 window.fetch = (async (input, init) => {
   const path = String(input),
     method = init?.method ?? 'GET',
@@ -421,6 +435,8 @@ window.fetch = (async (input, init) => {
     if (method === 'PUT') browserTabSuffix = body.suffix.trim();
     data = { suffix: browserTabSuffix };
   } else if (path === '/api/settings/ui-auth') data = { auth: { mode: 'none' } };
+  else if (path === '/api/settings/tool-reasoning' && method === 'GET')
+    data = { ok: true, nativeTools: [], efforts: ['off', 'medium'], overrides: [] };
   else if (path === '/api/settings/mcp-apps') {
     const scenario = new URLSearchParams(location.search).get('mcp-apps');
     if (method === 'PUT') {
@@ -498,6 +514,13 @@ window.fetch = (async (input, init) => {
       Object.assign(profile, structuredClone(body));
     }
     data = profile;
+  } else if (path === '/api/settings/inner-self' || path === '/api/settings/inner-self/reset') {
+    if (method === 'PUT') innerSelf = { ...innerSelf, ...body };
+    if (method === 'POST') {
+      const agent = innerSelf.agents.find((a) => a.id === body.agentId);
+      if (agent) Object.assign(agent, { answered: 0, hasAnswers: false });
+    }
+    data = innerSelf;
   } else if (path === '/api/settings/global-profile-documents')
     data = { documents: documents.filter((d) => ['RULES', 'ORIENTATION'].includes(d.kind)) };
   else if (path === '/api/settings/skills/git/preview')

@@ -452,6 +452,7 @@ export type ActiveChatRun = MinionAncestry & {
   status: string;
   phase?: string;
   latestUserMessage?: string | null;
+  latestUserMessageMetadata?: SessionTurn['metadata'];
   progress?: Array<{
     type?: string;
     runId?: string;
@@ -553,6 +554,7 @@ export type SessionTurn = {
     inboundEntryId?: string;
     completionEvent?: WorkflowCompletionEvent | null;
     lane?: 'main' | 'side_question';
+    broadcast?: import('../features/chat/chatInputs').BroadcastDelivery;
     chatInput?: import('../features/chat/chatInputs').ChatInputMetadata;
     steering?: { id: string; status: string; createdAt?: string };
     toolActivity?: ToolActivity;
@@ -675,6 +677,36 @@ export type ArchiveProofPage = {
   hasMore: boolean;
   nextCursor: string | null;
 };
+export interface ArchiveStudderProof {
+  status:
+    | 'surfaced'
+    | 'no_matches'
+    | 'timed_out'
+    | 'failed'
+    | 'skipped'
+    | 'omitted'
+    | 'unavailable';
+  reason: string | null;
+  elapsedMs: number | null;
+  candidates: number | null;
+  selected: number | null;
+  bytes: number | null;
+  timedOut: boolean;
+  failed: boolean;
+  suggestions: Array<
+    | {
+        id: string;
+        title: string;
+      }
+    | {
+        ref: string;
+        excerpt: string;
+        speaker?: string;
+        at?: string;
+      }
+  >;
+}
+
 export type ArchiveRunDetail = {
   pages?: Partial<Record<ArchiveProofSection, ArchiveProofPage>>;
   childIndexState?: 'building' | 'partial' | 'ready';
@@ -726,6 +758,7 @@ export type ArchiveRunDetail = {
     } | null;
     attachments: number;
     summary?: string | null;
+    studders?: { brain: ArchiveStudderProof; session: ArchiveStudderProof };
     contextEvents?: Array<Record<string, unknown>>;
     attachmentManifest?: Array<Record<string, unknown>>;
     currentAttachmentManifest?: Array<Record<string, unknown>>;

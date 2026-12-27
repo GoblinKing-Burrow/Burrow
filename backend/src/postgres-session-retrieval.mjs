@@ -1,3 +1,4 @@
+import { groupEraSQL } from './group-era-visibility.mjs';
 import { recallLexicalQuery } from './session-recall-query.mjs';
 // Unicode 17.0 / ECMAScript default lower mappings, generated from Node.
 // PostgreSQL collation-dependent lower() is NOT the search authority. Originals
@@ -665,28 +666,57 @@ export async function privateDestination(client, {agentId,sessionId}) {
     AND ${privateDialogue}`, [agentId,sessionId])).rowCount === 1;
 }
 
+// Query-independent document sample. Stable hash order spans the entire
+// authorized history; square-root growth keeps hydration sublinear.
+const sample = (source, key) => `WITH corpus AS MATERIALIZED (${source}),
+  selected AS (SELECT * FROM corpus ORDER BY hashtextextended(${key},0)
+    LIMIT (SELECT ceil(sqrt(count(*)::float8))::bigint FROM corpus))`;
+
 export async function suggestDialogue(pool, embeddings, input) {
   const {agentId,sessionId,room,pairs,kind,signal,deadline} = input;
-  if (!agentId || !sessionId || agentId === 'group-channel') return [];
-  if (kind === 'semantic') return room ? [] : embeddings?.suggest?.(input) ?? [];
-  if (!pairs.length) return [];
+  const skip = () => { input.onSkip?.(); return []; };
+  if (!agentId || !sessionId || agentId === 'group-channel') return skip();
+  if (kind === 'semantic') return room || !embeddings?.suggest ? skip() : embeddings.suggest(input);
+  if (!pairs.length) return skip();
   return withArchiveRead(pool, async client => {
     if (room) {
       // Shared messages are display-only (entersPrompt=false), so recall rows
       // intentionally lack grams. Read only this live generation, never lanes.
       const values = [room.channelId,agentId,room.generation ?? '0',room.channelCreatedAt];
+      const scope = groupEraSQL(values, input.roomRanges ?? null);
+      if (kind === 'baseline') {
+        const source = `SELECT e.agent_id,e.session_id,e.sequence FROM group_channels g
+          JOIN conversation_sessions s ON s.agent_id='group-channel' AND s.session_id=g.id
+          JOIN conversation_entries e ON e.agent_id=s.agent_id AND e.session_id=s.session_id
+          WHERE g.id=$1 AND g.deleted_at IS NULL AND g.created_at=$4::timestamptz
+          AND $2=ANY(g.participant_agent_ids) AND COALESCE(s.metadata->>'roomGeneration','0')=$3 ${scope}`;
+        return (await client.query(`${sample(source,'sequence::text')}
+          SELECT e.sequence::text, e.entry FROM selected JOIN conversation_entries e USING(agent_id,session_id,sequence)`,values)).rows;
+      }
       const probes = pairs.map(pair => '(' + pair.map(word =>
         `strpos(lower(e.entry::text),$${values.push(word)})>0`).join(' AND ') + ')');
-      return (await client.query(`SELECT e.entry FROM conversation_entries e
-        JOIN conversation_sessions s USING(agent_id,session_id) JOIN group_channels g ON g.id=s.session_id
-        WHERE e.agent_id='group-channel' AND g.id=$1 AND g.deleted_at IS NULL
-        AND g.created_at=$4::timestamptz AND $2=ANY(g.participant_agent_ids) AND COALESCE(s.metadata->>'roomGeneration','0')=$3
-        AND (${probes.join(' OR ')}) ORDER BY e.sequence DESC LIMIT 24`,values)).rows;
+      // Keep authorization and hits in one snapshot. An eligible room with no
+      // matches emits a null row; a stale or inaccessible room emits no rows.
+      const { rows } = await client.query(`SELECT hit.sequence, hit.entry FROM group_channels g
+        JOIN conversation_sessions s ON s.agent_id='group-channel' AND s.session_id=g.id
+        LEFT JOIN LATERAL (SELECT e.sequence::text AS sequence, e.entry FROM conversation_entries e
+          WHERE e.agent_id=s.agent_id AND e.session_id=s.session_id ${scope} AND (${probes.join(' OR ')})
+          ORDER BY e.sequence DESC LIMIT 24) hit ON true
+        WHERE g.id=$1 AND g.deleted_at IS NULL AND g.created_at=$4::timestamptz
+          AND $2=ANY(g.participant_agent_ids) AND COALESCE(s.metadata->>'roomGeneration','0')=$3`, values);
+      return rows.length ? rows.filter(row => row.entry != null) : skip();
     }
-    if (!await privateDestination(client,input) || !(await sessionRecallReadinessInTransaction(client)).ready) return [];
+    if (!await privateDestination(client,input) || !(await sessionRecallReadinessInTransaction(client)).ready) return skip();
     const values = [agentId];
     const probes = pairs.map(pair => `r.grams @> $${values.push(pair.flatMap(gramsFor))}::text[]`);
     const domain = `r.eligible AND ${privateDialogue} AND ${canonical()}`;
+    if (kind === 'baseline') {
+      const source = `SELECT r.agent_id,r.session_id,r.source_store,r.source_id,r.ordinal
+        FROM conversation_recall_rows r JOIN conversation_sessions s USING(agent_id,session_id)
+        WHERE r.agent_id=$1 AND NOT r.summary AND ${domain}`;
+      const key = 'ROW(session_id,source_store,source_id,ordinal)::text';
+      return (await client.query(`${sample(source,key)} ${hydrate}`,[agentId])).rows;
+    }
     // Filter via GIN before hydrating originals. Bound repeat occurrences (the
     // prompt can only hold a few); verify exact tokens after trigram lookup.
     const result = await client.query(`WITH selected AS MATERIALIZED (

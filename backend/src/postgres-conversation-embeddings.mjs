@@ -285,7 +285,7 @@ export class PostgresConversationEmbeddings {
     page.length===this.batchSize?JSON.stringify([page.at(-1).agent_id,page.at(-1).hash]):null]);
   });
  }
- async indexOne(s,signal) {
+ async indexOne(s,signal,owner) {
   const st=await this.state();
   const row=(await this.pool.query(`SELECT d.* FROM conversation_embedding_documents d WHERE d.indexed_epoch=0 AND d.next_attempt_at<=now()
    AND EXISTS(SELECT 1 FROM conversation_embedding_refs f JOIN conversation_recall_rows r USING(${key}) JOIN conversation_sessions s USING(agent_id,session_id)
@@ -294,7 +294,13 @@ export class PostgresConversationEmbeddings {
   if(!row)return false;
   let phase='provider';
   try{
-   const vector=checkedVector(await abortable(()=>this.provider.embed({connectionId:s.connection_id,model:s.model,text:row.text,signal}),signal),st.dimensions);
+   const embed=()=>abortable(()=>this.provider.embed({connectionId:s.connection_id,model:s.model,text:row.text,signal}),signal);
+   const result=this.memoryEras ? await this.memoryEras.during(row.agent_id,async()=>{
+    const active=await this.pool.query('SELECT 1 FROM conversation_embedding_documents WHERE agent_id=$1 AND hash=$2 AND text=$3',[row.agent_id,row.hash,row.text]);
+    return active.rowCount ? embed() : null;
+   },owner) : await embed();
+   if(result===null && this.memoryEras)return false;
+   const vector=checkedVector(result,st.dimensions);
    signal.throwIfAborted();
    const current=await this.reconcile();if(!same(s,current)||signal.aborted)return false;
    phase='storage';
@@ -347,7 +353,7 @@ export class PostgresConversationEmbeddings {
    await this.backfillPage();await this.projectDirty();await this.cleanup();
    for(let i=0;i<this.embeddingBatchSize&&!controller.signal.aborted;i++){
     const current=await this.reconcile();if(!same(s,current))return;
-    if(!await this.indexOne(s,controller.signal))break;
+    if(!await this.indexOne(s,controller.signal,owner))break;
    }
   }finally{
    if(locked)await owner.query("SELECT pg_advisory_unlock(hashtextextended(current_schema() || ':conversation-embedding-worker',0))").catch(error=>{if(!this.stopped)this.reportFailure(error, 'unlock');});
@@ -377,7 +383,8 @@ export class PostgresConversationEmbeddings {
  // Prompt assembly must not run migrations, reconcile configuration, or
  // reindex. Never hold a database connection across a provider request.
  async suggest(input) {
-  if (!this.vectorSchema || input.room) return [];
+  const skip = () => { input.onSkip?.(); return []; };
+  if (!this.vectorSchema || input.room) return skip();
   const {agentId,signal,deadline,query,embed = (provider, request) => provider.embed(request)} = input;
   const snapshot = async client => {
    if (!await privateDestination(client,input)) return null;
@@ -388,15 +395,15 @@ export class PostgresConversationEmbeddings {
    return enabled(s) && s.signature===signature(s) ? s : null;
   };
   const s = await withArchiveRead(this.pool,snapshot,{signal,deadline});
-  if (!s) return [];
+  if (!s) return skip();
   const valid = async () => fingerprint(await this.models.get(s.connection_id)) === s.connection_fingerprint;
-  if (!await valid()) return [];
+  if (!await valid()) return skip();
   signal.throwIfAborted();
   const vector = await embed(this.provider,{connectionId:s.connection_id,model:s.model,text:query,query:true,signal},s.generation);
-  if (!await valid()) return [];
+  if (!await valid()) return skip();
   return withArchiveRead(this.pool, async client => {
    const current = await snapshot(client);
-   if (!same(s,current) || current.epoch!==s.epoch) return [];
+   if (!same(s,current) || current.epoch!==s.epoch) return skip();
    const q = conversationEmbeddingCandidateQuery({agentId,vector,dimensions:s.dimensions,epoch:s.epoch,
     vectorSchema:this.vectorSchema,privateOnly:true});
    return (await client.query(q.sql,q.values)).rows;

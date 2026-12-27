@@ -14,7 +14,7 @@ function Leave({ leave }: { leave: () => void }) {
   const navigate = useUnsavedNavigation();
   return <button onClick={() => navigate(leave)}>Leave</button>;
 }
-function setup(leave = vi.fn(), native = false) {
+function setup(leave = vi.fn(), native = false, additional: SavedProvider[] = []) {
   const refresh = vi.fn().mockResolvedValue(undefined);
   render(
     <ConfirmProvider>
@@ -31,6 +31,7 @@ function setup(leave = vi.fn(), native = false) {
               model: 'first',
               effort: 'medium',
               temperature: 0.6,
+              autoReasoning: additional.length > 0,
               thinkingMode: native ? 'adaptive' : null,
             } as Agent
           }
@@ -58,6 +59,7 @@ function setup(leave = vi.fn(), native = false) {
                   }
                 : {}),
             } as SavedProvider,
+            ...additional,
           ]}
           onAgentsChanged={refresh}
         />
@@ -192,4 +194,138 @@ it('commits once on release and isolates failed adjustments until retry or disca
   fireEvent.click(screen.getByText('Discard changes'));
   expect(slider.value).toBe('0.6');
   expect(api).toHaveBeenCalledOnce();
+});
+
+it('toggles Auto without replaying stale tuning and rejects a mismatched owner on acknowledgement', async () => {
+  const selection = {
+    agentId: 'local:echo',
+    connectionId: 'c',
+    model: 'first',
+    reasoningEffort: 'high',
+    temperature: 0.9,
+    autoReasoning: true,
+  };
+  const current = { selection, defaultSelection: selection };
+  vi.mocked(api)
+    .mockReset()
+    .mockResolvedValueOnce(current)
+    .mockResolvedValueOnce({ selection })
+    .mockResolvedValueOnce(current)
+    .mockResolvedValueOnce({ selection: { ...selection, agentId: 'other', autoReasoning: false } })
+    .mockResolvedValueOnce(current)
+    .mockResolvedValueOnce({ selection: { ...selection, autoReasoning: false } });
+  const refresh = setup();
+  const auto = screen.getByLabelText('Auto reasoning') as HTMLInputElement;
+  expect(auto.checked).toBe(false);
+  fireEvent.click(auto);
+  await waitFor(() => expect(refresh).toHaveBeenCalledOnce());
+  expect(auto.checked).toBe(true);
+  expect(JSON.parse(String(vi.mocked(api).mock.calls[1][1]?.body))).toEqual({
+    connectionId: 'c',
+    model: 'first',
+    autoReasoning: true,
+  });
+  expect((screen.getByLabelText('Effort') as HTMLSelectElement).value).toBe('high');
+  expect((screen.getByRole('slider') as HTMLInputElement).value).toBe('0.9');
+  fireEvent.click(auto);
+  await screen.findByText(/Invalid Auto reasoning acknowledgement/);
+  expect(refresh).toHaveBeenCalledOnce();
+  fireEvent.click(screen.getByText('Retry'));
+  await waitFor(() => expect(refresh).toHaveBeenCalledTimes(2));
+  expect(auto.checked).toBe(false);
+  expect((screen.getByLabelText('Effort') as HTMLSelectElement).value).toBe('high');
+});
+it('materializes the effective unsaved model and mode on first opt-in, rejecting an ignored toggle', async () => {
+  const selection = {
+    agentId: 'local:echo',
+    connectionId: 'c',
+    model: 'first',
+    reasoningEffort: 'medium',
+    thinkingMode: 'adaptive',
+    temperature: 0.2,
+    autoReasoning: false,
+  };
+  vi.mocked(api)
+    .mockReset()
+    .mockResolvedValueOnce({ selection, defaultSelection: null })
+    .mockResolvedValueOnce({ selection });
+  const refresh = setup(vi.fn(), true);
+  fireEvent.click(screen.getByLabelText('Auto reasoning'));
+  await screen.findByText(/Invalid Auto reasoning acknowledgement/);
+  expect(JSON.parse(String(vi.mocked(api).mock.calls[1][1]?.body))).toEqual({
+    connectionId: 'c',
+    model: 'first',
+    reasoningEffort: 'medium',
+    thinkingMode: 'adaptive',
+    temperature: 0.2,
+    autoReasoning: true,
+  });
+  expect(refresh).not.toHaveBeenCalled();
+});
+it('does not revert a changed model in another tab on Auto opt-in', async () => {
+  const selection = {
+    agentId: 'local:echo',
+    connectionId: 'c',
+    model: 'second',
+    autoReasoning: false,
+  };
+  vi.mocked(api).mockReset().mockResolvedValueOnce({ selection, defaultSelection: selection });
+  setup();
+  fireEvent.click(screen.getByLabelText('Auto reasoning'));
+  await screen.findByText(/default model changed/);
+  expect(api).toHaveBeenCalledOnce();
+});
+
+it('switches an Auto-enabled agent to an exact ACP selection without replaying tuning', async () => {
+  const request = {
+    connectionId: 'ag',
+    model: 'Gemini-Exact',
+    reasoningEffort: 'off',
+    autoReasoning: false,
+  };
+  const selection = { agentId: 'local:echo', ...request };
+  vi.mocked(api)
+    .mockResolvedValueOnce({ selection: { ...selection, model: 'wrong' } })
+    .mockResolvedValueOnce({ selection });
+  const refresh = setup(vi.fn(), true, [
+    {
+      id: 'ag',
+      provider: 'Google',
+      apiType: 'antigravity',
+      authConfigured: true,
+      auth: { type: 'oauth', provider: 'google-antigravity' },
+      url: '',
+      apiKey: '',
+      models: [request.model],
+      modelLabels: { [request.model]: 'Readable' },
+      defaultEfforts: { [request.model]: 'high' },
+      connectionModels: [
+        {
+          id: request.model,
+          selected: true,
+          manual: false,
+          discoveredInput: ['text'],
+          discoveredOutput: ['text'],
+        },
+      ],
+    },
+  ]);
+  expect(screen.getByLabelText('Auto reasoning')).toHaveProperty('checked', true);
+  fireEvent.change(screen.getByLabelText('Provider'), { target: { value: 'ag' } });
+  await screen.findByText(/Invalid Antigravity model acknowledgement/);
+  expect(refresh).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByText('Retry'));
+  await waitFor(() => expect(refresh).toHaveBeenCalledOnce());
+  expect(api).toHaveBeenCalledTimes(2);
+  for (const [path, init] of vi.mocked(api).mock.calls) {
+    expect(path).toBe('/api/agents/local%3Aecho/model-selection');
+    expect(init?.method).toBe('PUT');
+    expect(JSON.parse(String(init?.body))).toEqual(request);
+  }
+  expect(screen.getByLabelText('Model')).toHaveProperty('value', request.model);
+  expect(screen.getByText('Readable')).toBeTruthy();
+  expect(screen.queryByLabelText('Auto reasoning')).toBeNull();
+  expect(screen.queryByLabelText('Effort')).toBeNull();
+  expect(screen.queryByLabelText('Thinking')).toBeNull();
+  expect(screen.queryByRole('slider')).toBeNull();
 });

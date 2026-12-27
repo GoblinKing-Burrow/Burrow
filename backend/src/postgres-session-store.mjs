@@ -5,12 +5,13 @@ import { readPostgresAgentActivity, readPostgresAgentActivitySnapshot } from './
 import { text, required, cursorValue, limitValue, rowEntry, proofRunKey } from './postgres-session-values.mjs';
 import { withArchiveRead } from './postgres-archive-read.mjs';
 import { archivePayloadKeySQL } from './postgres-archive-lexical.mjs';
-import { suggestDialogue, searchRecallCandidates, recallNeighbors } from './postgres-session-retrieval.mjs';
+import { privateDialogue, suggestDialogue, searchRecallCandidates, recallNeighbors } from './postgres-session-retrieval.mjs';
 import { projectPendingActions } from './session-entry.mjs';
 import { fenceChatInputsForReset } from './postgres-chat-input-store.mjs';
 import { matchCompactionOccurrences, COMPACTION_COPY_BATCH_SIZE } from './postgres-compaction.mjs';
 import { readArchiveTranscriptPage } from './postgres-archive-page.mjs';
 import { listGroupChannelArchiveCatalog, listGroupChannelArchiveCalendarDates, readGroupChannelArchivePage } from './postgres-group-channel-read.mjs';
+import { groupEntryVisible, groupEraRanges, groupEraSQL } from './group-era-visibility.mjs';
 import { groupParticipantRunProvenanceSQL } from './postgres-group-participant.mjs';
 import { retentionSessionCandidate } from './retention.mjs';
 import { normalizePostgresPool } from './postgres-foundation.mjs';
@@ -78,10 +79,11 @@ export function assertConversationDeletionAllowed(sessionId, metadata = {}) {
 
 /** Staged PostgreSQL authority boundary; callers explicitly own the pool. */
 export class PostgresSessionStore {
-  constructor({ pool, ownsPool = false, clock = stamp } = {}) {
+  constructor({ pool, ownsPool = false, clock = stamp, memoryEras = null } = {}) {
     if (!pool?.query || !pool?.connect) throw new Error('session_postgres_pool_required');
-    this.pool = normalizePostgresPool(pool); this.ownsPool = ownsPool; this.clock = clock; this.proofProjection = null;
+    this.pool = normalizePostgresPool(pool); this.ownsPool = ownsPool; this.clock = clock; this.proofProjection = null; this.memoryEras = memoryEras;
   }
+  eraRanges(agentId) { return this.memoryEras?.ranges(agentId) ?? null; }
   // A separate read owner, never given the facade or its mutation callbacks.
   // Lazy creation also preserves lightweight prototype-based read adapters.
   get archiveReads() { return this.archiveReadStore ||= new PostgresSessionReadStore({ pool: this.pool }); }
@@ -297,7 +299,7 @@ export class PostgresSessionStore {
     return withPostgresTransaction(this.pool, async client => {
       await client.query('SELECT 1 FROM conversation_sessions WHERE agent_id=$1 AND session_id=$2 FOR UPDATE', [agentId, sessionId]);
       const transaction = postgresTransactionContext(client);
-      return work(new PostgresSessionStore({ pool: transaction, clock: this.clock }), transaction);
+      return work(new PostgresSessionStore({ pool: transaction, clock: this.clock, memoryEras: this.memoryEras }), transaction);
     }, { signal });
   }
 
@@ -372,7 +374,7 @@ export class PostgresSessionStore {
     return rows.map(row => ({ ...rowEntry(row), sessionId }));
   }
 
-  async readActiveEntryById({ agentId, sessionId, entryId, signal, includeResetHistory = false, withOccurrence = false } = {}) {
+  async readActiveEntryById({ agentId, sessionId, entryId, signal, deadline, includeResetHistory = false, withOccurrence = false } = {}) {
     // The logical identity projection is indexed on both stores and includes
     // older rows with only a payload ID. Never parse archived bodies to find a
     // quote: validation runs before the browser receives send acknowledgment.
@@ -394,19 +396,21 @@ export class PostgresSessionStore {
             WHERE r.agent_id=$1 AND r.session_id=$2 AND r.kind='reset'),0)))
         AND burrow_history_key(e.entry_key)=burrow_history_text($3)
         AND (e.entry_id=$3 OR NULLIF(e.entry_id,'') IS NULL)
-    ) matches ORDER BY priority,generation DESC,source DESC,sequence LIMIT 1`, [agentId, sessionId, entryId, includeResetHistory], { signal });
+    ) matches ORDER BY priority,generation DESC,source DESC,sequence LIMIT 1`, [agentId, sessionId, entryId, includeResetHistory], { signal, deadline });
     if (withOccurrence && rows[0]) return { entry: rowEntry(rows[0]), session_id: sessionId, reset_archive: rows[0].reset_archive };
     return rowEntry(rows[0]);
   }
 
-  async readMessageTail({ agentId: rawAgentId, sessionId: rawSessionId, limit = 200, before = null } = {}) {
+  async readMessageTail({ agentId: rawAgentId, sessionId: rawSessionId, limit = 200, before = null, roomRanges = null } = {}) {
     const agentId = required(rawAgentId, 'agentId'); const sessionId = required(rawSessionId, 'sessionId');
     const size = limitValue(limit); let cursor = before == null ? null : cursorValue(before).toString();
     const matches = [];
     while (matches.length <= size) {
-      const { rows } = await this.pool.query(`SELECT sequence,entry FROM conversation_entries
-        WHERE agent_id=$1 AND session_id=$2 AND ($3::bigint IS NULL OR sequence<$3::bigint)
-        ORDER BY sequence DESC LIMIT $4`, [agentId, sessionId, cursor, 256]);
+      const values = [agentId, sessionId, cursor, 256];
+      const scope = agentId === 'group-channel' ? groupEraSQL(values, roomRanges) : '';
+      const { rows } = await this.pool.query(`SELECT sequence,entry FROM conversation_entries e
+        WHERE agent_id=$1 AND session_id=$2 AND ($3::bigint IS NULL OR sequence<$3::bigint) ${scope}
+        ORDER BY sequence DESC LIMIT $4`, values);
       for (const row of rows) {
         if (row.entry.type === 'message') matches.push(rowEntry(row));
         if (matches.length > size) break;
@@ -458,11 +462,37 @@ export class PostgresSessionStore {
   }
 
   async searchRecallCandidates(args = {}) { return searchRecallCandidates(this.pool, args); }
+  // Exact retained sources only. No semantic lookup or re-ranking on Proof reads.
+  async studderTitles({agentId, ids, signal, deadline}) {
+    const { rows } = await sessionReadQuery(this.pool, `SELECT id,title FROM brain_memories
+      WHERE agent_id=$1 AND id=ANY($2::text[]) AND deleted_at IS NULL`, [agentId, ids], {signal, deadline});
+    return new Map(rows.map(row => [row.id,row.title]));
+  }
+
+  async studderEntry({agentId, ref, signal, deadline}) {
+    const room = ref.kind === 'group';
+    const sessionId = room ? ref.channelId : ref.sessionId;
+    if (!room && (agentId !== ref.agentId || (sessionId.startsWith('group-') &&
+        (await this.listLegacyGroupParticipantSessions({agentId,sessionIds:[sessionId],signal,deadline})).length))) return null;
+    const entry = await this.readActiveEntryById({agentId:room ? 'group-channel' : agentId,
+      sessionId, entryId:ref.entryId, includeResetHistory:!room, signal, deadline});
+    if (entry?.id !== ref.entryId) return null;
+    if (room && !groupEntryVisible(entry, await groupEraRanges(this, agentId))) return null;
+    const access = room ? await sessionReadQuery(this.pool, `SELECT 1 FROM group_channels g
+      JOIN conversation_sessions s ON s.agent_id='group-channel' AND s.session_id=g.id
+      WHERE g.id=$1 AND g.deleted_at IS NULL AND $2=ANY(g.participant_agent_ids)
+      AND COALESCE(s.metadata->>'roomGeneration','0')=$3`, [sessionId,agentId,ref.generation], {signal,deadline}) :
+      await sessionReadQuery(this.pool, `SELECT 1 FROM conversation_sessions s
+        WHERE s.agent_id=$1 AND s.session_id=$2 AND ${privateDialogue}`, [agentId,sessionId], {signal,deadline});
+    return access.rowCount === 1 ? entry : null;
+  }
+
   async suggestDialogue(input) {
     const {agentId,sessionId,signal,deadline} = input;
     const lanes = sessionIds => this.listLegacyGroupParticipantSessions({agentId,sessionIds,signal,deadline});
-    if (!input.room && sessionId.startsWith('group-') && (await lanes([sessionId])).length) return [];
-    const hits = await suggestDialogue(this.pool,this.embeddings,input);
+    if (!input.room && sessionId.startsWith('group-') && (await lanes([sessionId])).length) { input.onSkip?.(); return []; }
+    const roomRanges = input.room && input.roomRanges === undefined ? await groupEraRanges(this, agentId) : input.roomRanges;
+    const hits = await suggestDialogue(this.pool,this.embeddings,{...input, roomRanges});
     if (input.room) return hits;
     // A private session name can start with group-. Check durable provenance.
     const possible = [...new Set(hits.map(r=>r.session_id).filter(id=>id.startsWith('group-')))];
@@ -482,7 +512,7 @@ export class PostgresSessionStore {
     return result.rows.length > 0;
   }
 
-  async listSessions({ agentId: rawAgentId, includeArchived = true, updatedSince = null, summaryFields = null, signal, deadline } = {}) {
+  async listSessions({ agentId: rawAgentId, includeArchived = true, updatedSince = null, summaryFields = null, sessionIds = null, omitCounts = false, candidateLimit = null, signal, deadline } = {}) {
     const values = [required(rawAgentId, 'agentId')];
     const since = updatedSince ? `AND s.updated_at > $${values.push(updatedSince)}` : '';
     // Keep both forms of the internal-session markers until the UI reader
@@ -502,10 +532,16 @@ export class PostgresSessionStore {
         WHERE f.key=ANY($${top}::text[])), '{}'::jsonb)`;
       continuity = 'NULL';
     }
+    const ids = sessionIds ? `AND s.session_id = ANY($${values.push(sessionIds)}::text[])` : '';
+    const bound = candidateLimit == null ? '' : `LIMIT $${values.push(candidateLimit)}`;
+    const counts = omitCounts && summaryFields ? '' : ` || (${liveCountProjection()})`;
+    // Bound candidates before projecting metadata or inspecting live transcripts.
     const result = await sessionReadQuery(this.pool, `SELECT session_id,
-      ${metadata} || (${liveCountProjection()}) AS metadata, created_at, updated_at, ${continuity} AS continuity_head
-      FROM conversation_sessions s WHERE s.agent_id=$1 ${since}
-      ${includeArchived ? '' : "AND COALESCE((metadata->>'archived')::boolean,false)=false"}
+      ${metadata}${counts} AS metadata, created_at, updated_at, ${continuity} AS continuity_head
+      FROM (SELECT agent_id, session_id, metadata, created_at, updated_at FROM conversation_sessions s
+        WHERE s.agent_id=$1 ${since} ${ids}
+        ${includeArchived ? '' : "AND COALESCE((metadata->>'archived')::boolean,false)=false"}
+        ORDER BY updated_at DESC ${bound}) s
       ORDER BY updated_at DESC`, values, { signal, deadline });
     return result.rows.map(row => {
       const record = { ...row.metadata, ...(row.continuity_head ? { continuityHead: row.continuity_head } : {}),

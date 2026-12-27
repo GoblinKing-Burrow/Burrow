@@ -1,3 +1,4 @@
+import { studderProof } from './studder-proof.mjs';
 import { correlateArchiveTools, archiveToolHistory, archiveToolResultForEntry as resultForEntry } from './archive-tool-history.mjs';
 import { archiveRunExecution, archiveRunStatus } from './archive-run-state.mjs';
 import { outcomeEvidenceForResult } from './outcome-tools.mjs';
@@ -225,7 +226,7 @@ function contextSummary(context) {
   if (!context) return null;
   return compressionOutcome(context).detail;
 }
-function contextProof(receipt = null) {
+async function contextProof(receipt, scope) {
   const source = receipt?.contextBuildReceipt;
   if (!source) return null;
   const compression = source.compression || null;
@@ -242,6 +243,7 @@ function contextProof(receipt = null) {
     } : null,
   }));
   const result = {
+    studders: await studderProof(receipt, scope),
     budget: source.budget ? {
       estimatedTokens: Number(source.budget.estimatedTokens) || 0,
       contextWindow: Number(source.budget.contextWindow) || null,
@@ -444,6 +446,14 @@ function timelineFor({ execution, receipt, answer, request, workflowEvent, taskW
       summary: `Workflow event ${workflowEvent.id}: ${origin}. Handling request: ${safeDetail(request?.content)}`,
       evidence: 'runtime_receipt' });
   }
+  for (const { ts, reasoning: r } of trace?.timeline ?? []) {
+    if (!r?.auto) continue;
+    const tools = Array.isArray(r.triggers) ? r.triggers.map(t => typeof t === 'string' ? t : `${t?.connectionId ?? 'native'}/${t?.toolName} (${t?.effort})`).join(', ') : '';
+    const label = r.studderId ? `Studder ${r.studderId} · proposal ${r.proposalRequestId} · ${r.fromEffort ?? 'unknown'} → ` : 'Auto · ';
+    const usage = r.requestId ? ` · request ${r.requestId} · ${Math.round(r.durationMs)} ms · ${r.total ?? 'unknown'} tokens (${r.input ?? '?'} in, ${r.output ?? '?'} out)` : '';
+    timeline.push({ kind: 'observation', ts, evidence: 'trace_receipt', status: ['failed','cancelled','unsupported'].includes(r.outcome) ? 'warning' : 'observed',
+      summary: redactAndTruncateText(`${label}${r.minimum ? `${r.minimum} required, unchanged at ` : ''}${r.effectiveEffort ?? 'unavailable'} (configured ${r.configuredEffort}) · ${r.outcome}${usage}${tools ? ` · ${tools}` : ''}`, { maxChars: 4096 }).text });
+  }
   timeline.push(...correlatedToolTimeline(executionEntries, trace, execution));
   // Activity cards are a legacy aggregate. Canonical calls/results or trace
   // activities are more precise and must not be rendered a second time.
@@ -533,7 +543,7 @@ async function proofDetail({ conversationStore, agentId, agentName, sessionId, r
   const status = archiveRunStatus(execution, answer);
   const toolHistory = archiveToolHistory(correlateArchiveTools(executionEntries, null, { terminal: execution.status !== 'running' }));
   delete toolHistory.traceOnly;
-  const context = contextProof(receipt);
+  const context = await contextProof(receipt, { conversationStore, agentId, sessionId, signal, deadline });
   if (context) context.summary = contextSummary(context);
   const subagents = subagentRecords.get(sessionId, runId);
   const recorded = verificationEvidence(evidence);

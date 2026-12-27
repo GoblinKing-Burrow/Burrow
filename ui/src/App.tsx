@@ -12,6 +12,7 @@ import { chatAgents, capabilityAgents, isAgentEnabled } from './app/agentCatalog
 import { UnsavedChangesProvider, useUnsavedNavigation } from './app/UnsavedChanges';
 import { useBrowserTabTitle } from './app/browserTab';
 import { useAppMutations } from './app/useAppMutations';
+import { isAntigravity, selectableConversationProviders } from './app/modelSelectionOptions';
 import { useModelSelectionWriter } from './app/useModelSelectionWriter';
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { PointerEvent } from 'react';
@@ -206,6 +207,8 @@ function AppContent({ discovery }: { discovery: ReturnType<typeof useModDiscover
     rightSinglePanel,
     setRightSinglePanel,
   } = usePersistedLayout();
+  const [railTab, setRailTab] = useState<ChatSettingsTab>('agent');
+  const [openedSettings, setOpenedSettings] = useState(false);
   const {
     composerResetGeneration,
     isAttachmentScopeCurrent,
@@ -249,7 +252,7 @@ function AppContent({ discovery }: { discovery: ReturnType<typeof useModDiscover
     cancelRuntimeRun,
     retireRuntimeRun,
     observeChatInputs,
-  } = useChatSession(selectedAgentId);
+  } = useChatSession(selectedAgentId, openedSettings && railTab === 'room');
   const confirmDelete = useConfirm();
   const [deleting, setDeleting] = useState(false);
   const [isResettingSession, setIsResettingSession] = useState(false);
@@ -306,7 +309,11 @@ function AppContent({ discovery }: { discovery: ReturnType<typeof useModDiscover
     () => observeConversationOperator(conversationOperatorId),
     [conversationOperatorId],
   );
-  const visibleTabs = tabs;
+  const visibleTabs = tabs.map((tab) =>
+    tab.kind === 'chat' && selected.name
+      ? { ...tab, label: `${tab.label} · ${selected.name}` }
+      : tab,
+  );
   const activeTab = visibleTabs.find((tab) => tab.id === activeTabId) ?? visibleTabs[0];
   // The NDJSON stream is the authority for a live run. Polling traces here used
   // to race the stream and replace its tool card with stale snapshots.
@@ -396,8 +403,6 @@ function AppContent({ discovery }: { discovery: ReturnType<typeof useModDiscover
   );
   const privateModel = !roomId ? settings.data?.models?.[resourceAgentId] : undefined;
   const effectivePrivate = conversationAgent(selected, privateModel, savedProviders);
-  const [railTab, setRailTab] = useState<ChatSettingsTab>('agent');
-  const [openedSettings, setOpenedSettings] = useState(false);
   const [roomMembers, setRoomMembers] = useState<{ roomId: string; ids: string[] }>();
   const [roomSelection, setRoomSelection] = useState<{ roomId: string; agentId: string }>();
   const reportRoomMembers = useCallback(
@@ -474,9 +479,8 @@ function AppContent({ discovery }: { discovery: ReturnType<typeof useModDiscover
     const next = { ...settingsAgent, ...patch };
     if (!next.modelConnectionId || !next.model) return false;
     const modelChanged = Boolean(patch.modelConnectionId || patch.model);
-    const catalogModel = savedProviders
-      .find(({ id }) => id === next.modelConnectionId)
-      ?.connectionModels?.find(({ id }) => id === next.model);
+    const provider = savedProviders.find(({ id }) => id === next.modelConnectionId);
+    const catalogModel = provider?.connectionModels?.find(({ id }) => id === next.model);
     const supportsTemperature = catalogModel?.supportsTemperature !== false;
     const persistent =
       allowSettingsPersistent && !modelChanged && catalogModel?.persistentSupported === true
@@ -492,10 +496,14 @@ function AppContent({ discovery }: { discovery: ReturnType<typeof useModDiscover
           [settingsAgentId]: {
             modelConnectionId: next.modelConnectionId,
             model: next.model,
-            effort: next.effort,
-            ...(next.thinkingMode !== undefined ? { thinkingMode: next.thinkingMode } : {}),
-            ...(temperature !== undefined ? { temperature } : {}),
-            ...(persistent ? { persistent } : {}),
+            ...(isAntigravity(provider)
+              ? { effort: 'off' }
+              : {
+                  effort: next.effort,
+                  ...(next.thinkingMode !== undefined ? { thinkingMode: next.thinkingMode } : {}),
+                  ...(temperature !== undefined ? { temperature } : {}),
+                  ...(persistent ? { persistent } : {}),
+                }),
           },
         },
       });
@@ -880,7 +888,11 @@ function AppContent({ discovery }: { discovery: ReturnType<typeof useModDiscover
                 section="agent"
                 allowPersistent={allowSettingsPersistent}
                 selected={settingsAgent}
-                savedProviders={savedProviders}
+                savedProviders={
+                  !roomId && isChildSession
+                    ? selectableConversationProviders(savedProviders)
+                    : savedProviders
+                }
                 updateAgent={roomId || nativePrivate ? writeScopedModel : updateAgent}
                 locked={
                   ((roomId || nativePrivate) && !settings.data) ||

@@ -599,6 +599,27 @@
           },
           {
             "$ref": "#/components/parameters/Limit"
+          },
+          {
+            "name": "summaryOnly",
+            "in": "query",
+            "description": "Omit turn counts. Without q, skips live entry counts entirely.",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "sessionId",
+            "in": "query",
+            "description": "Repeat to select exact session IDs within the other filters.",
+            "style": "form",
+            "explode": true,
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
           }
         ],
         "responses": {
@@ -3198,7 +3219,7 @@
           "Status"
         ],
         "summary": "Read agent model selection",
-        "description": "Returns selection including catalog fallback and defaultSelection (saved default or null).",
+        "description": "Returns selection including catalog fallback and defaultSelection (saved default or null). Normal selections include autoReasoning (boolean, false until enabled).",
         "operationId": "getAgentModelSelection",
         "responses": {
           "200": {
@@ -3228,7 +3249,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/ModelSelectionWrite"
+                "$ref": "#/components/schemas/AgentModelSelectionWrite"
               }
             }
           }
@@ -6725,6 +6746,73 @@
           }
         },
         "description": "Days across retained records independently of list pagination. Sessions include visible message occurrence days across canonical live/compacted/reset windows plus catalog update/reset-creation dates. Unknown message clocks do not acquire invented dates. Dreams include diary creation and cycle receipt start/creation, including failure-only receipts; workflow-events use event acceptance createdAt. Calendar is not filtered by q."
+      }
+    },
+    "/api/settings/tool-reasoning": {
+      "get": {
+        "tags": [
+          "Settings"
+        ],
+        "summary": "Read global tool reasoning minimums",
+        "operationId": "getToolReasoningSettings",
+        "description": "Requires operator UI or authorized Full Core API access; scoped tokens are not accepted. Unlisted native tools have no minimum. MCP and Mod operations default to medium.",
+        "responses": {
+          "200": {
+            "description": "Current global overrides and available tool and effort choices.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ToolReasoningSettings"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/ErrorResponse"
+          },
+          "403": {
+            "$ref": "#/components/responses/ErrorResponse"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "Settings"
+        ],
+        "summary": "Set or remove one global tool reasoning minimum",
+        "operationId": "saveToolReasoningSetting",
+        "description": "Requires operator UI or authorized Full Core API access; scoped tokens are not accepted. Write one exact key. Null effort restores the default. Tool grants are unchanged.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ToolReasoningWrite"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Current global overrides and available tool and effort choices.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ToolReasoningSettings"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/ErrorResponse"
+          },
+          "401": {
+            "$ref": "#/components/responses/ErrorResponse"
+          },
+          "403": {
+            "$ref": "#/components/responses/ErrorResponse"
+          }
+        }
       }
     },
     "/api/settings/timezone": {
@@ -13853,6 +13941,694 @@
           }
         }
       }
+    },
+    "/api/settings/inner-self": {
+      "get": {
+        "operationId": "getInnerSelf",
+        "summary": "Inspect the global questionnaire and completion counts",
+        "responses": {
+          "200": {
+            "description": "Questionnaire and status only; no answer content",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "enabled": {
+                      "type": "boolean"
+                    },
+                    "revision": {
+                      "type": "string"
+                    },
+                    "questions": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      },
+                      "uniqueItems": true
+                    },
+                    "agents": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "name": {
+                            "type": "string"
+                          },
+                          "enabled": {
+                            "type": "boolean"
+                          },
+                          "answered": {
+                            "type": "integer"
+                          },
+                          "hasAnswers": {
+                            "type": "boolean"
+                          },
+                          "generation": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "failed": {
+                            "type": "boolean"
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "name",
+                          "enabled",
+                          "answered",
+                          "hasAnswers",
+                          "generation",
+                          "failed"
+                        ],
+                        "additionalProperties": false
+                      }
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "enabled",
+                    "revision",
+                    "questions",
+                    "agents"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Operator only"
+          }
+        }
+      },
+      "put": {
+        "operationId": "saveInnerSelf",
+        "summary": "Configure Inner Self for Core identities",
+        "responses": {
+          "200": {
+            "description": "Questionnaire and status only; no answer content",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "enabled": {
+                      "type": "boolean"
+                    },
+                    "revision": {
+                      "type": "string"
+                    },
+                    "questions": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      },
+                      "uniqueItems": true
+                    },
+                    "agents": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "name": {
+                            "type": "string"
+                          },
+                          "enabled": {
+                            "type": "boolean"
+                          },
+                          "answered": {
+                            "type": "integer"
+                          },
+                          "hasAnswers": {
+                            "type": "boolean"
+                          },
+                          "generation": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "failed": {
+                            "type": "boolean"
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "name",
+                          "enabled",
+                          "answered",
+                          "hasAnswers",
+                          "generation",
+                          "failed"
+                        ],
+                        "additionalProperties": false
+                      }
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "enabled",
+                    "revision",
+                    "questions",
+                    "agents"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Operator only"
+          },
+          "409": {
+            "description": "Stale revision or agent generation"
+          },
+          "400": {
+            "description": "Invalid request"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "revision": {
+                    "type": "string"
+                  },
+                  "questions": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "uniqueItems": true
+                  }
+                },
+                "required": [
+                  "enabled",
+                  "revision",
+                  "questions"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/settings/inner-self/reset": {
+      "post": {
+        "operationId": "resetInnerSelf",
+        "summary": "Reset one complete Inner Self, including retired answers",
+        "responses": {
+          "200": {
+            "description": "Questionnaire and status only; no answer content",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "enabled": {
+                      "type": "boolean"
+                    },
+                    "revision": {
+                      "type": "string"
+                    },
+                    "questions": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      },
+                      "uniqueItems": true
+                    },
+                    "agents": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "name": {
+                            "type": "string"
+                          },
+                          "enabled": {
+                            "type": "boolean"
+                          },
+                          "answered": {
+                            "type": "integer"
+                          },
+                          "hasAnswers": {
+                            "type": "boolean"
+                          },
+                          "generation": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "failed": {
+                            "type": "boolean"
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "name",
+                          "enabled",
+                          "answered",
+                          "hasAnswers",
+                          "generation",
+                          "failed"
+                        ],
+                        "additionalProperties": false
+                      }
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "enabled",
+                    "revision",
+                    "questions",
+                    "agents"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Operator only"
+          },
+          "409": {
+            "description": "Stale revision or agent generation"
+          },
+          "400": {
+            "description": "Invalid request"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "revision": {
+                    "type": "string"
+                  },
+                  "agentId": {
+                    "type": "string"
+                  },
+                  "generation": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "revision",
+                  "agentId",
+                  "generation"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/memory/eras": {
+      "get": {
+        "operationId": "getMemoryEras",
+        "summary": "List active and dormant eras",
+        "description": "Operator only. Not available to agent calls or API tokens.",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "agentId",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "activeId": {
+                      "type": "string"
+                    },
+                    "eras": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "name": {
+                            "type": "string"
+                          },
+                          "createdAt": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "active": {
+                            "type": "boolean"
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "name",
+                          "createdAt",
+                          "active"
+                        ]
+                      }
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "activeId",
+                    "eras"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid input"
+          },
+          "403": {
+            "description": "Operator required"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "Stale revision, unsafe legacy data or work in progress"
+          }
+        }
+      },
+      "post": {
+        "operationId": "changeMemoryEra",
+        "summary": "Create and activate, switch, or copy one archived Brain",
+        "description": "Operator only. Not available to agent calls or API tokens.",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "activeId": {
+                      "type": "string"
+                    },
+                    "memoryId": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "ok"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid input"
+          },
+          "403": {
+            "description": "Operator required"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "Stale revision, unsafe legacy data or work in progress"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "action": {
+                        "type": "string",
+                        "enum": [
+                          "create"
+                        ]
+                      },
+                      "agentId": {
+                        "type": "string"
+                      },
+                      "expectedActiveId": {
+                        "type": "string"
+                      },
+                      "name": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "action",
+                      "agentId",
+                      "expectedActiveId",
+                      "name"
+                    ]
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "action": {
+                        "type": "string",
+                        "enum": [
+                          "switch"
+                        ]
+                      },
+                      "agentId": {
+                        "type": "string"
+                      },
+                      "expectedActiveId": {
+                        "type": "string"
+                      },
+                      "eraId": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "action",
+                      "agentId",
+                      "expectedActiveId",
+                      "eraId"
+                    ]
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "action": {
+                        "type": "string",
+                        "enum": [
+                          "restore"
+                        ]
+                      },
+                      "agentId": {
+                        "type": "string"
+                      },
+                      "expectedActiveId": {
+                        "type": "string"
+                      },
+                      "eraId": {
+                        "type": "string"
+                      },
+                      "memoryId": {
+                        "type": "string"
+                      },
+                      "expectedRevision": {
+                        "type": "integer",
+                        "minimum": 0
+                      }
+                    },
+                    "required": [
+                      "action",
+                      "agentId",
+                      "expectedActiveId",
+                      "eraId",
+                      "memoryId",
+                      "expectedRevision"
+                    ]
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/memory/eras/archive": {
+      "get": {
+        "operationId": "inspectMemoryEra",
+        "summary": "Inspect a section of dormant history",
+        "description": "Operator only. Not available to agent calls or API tokens.",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "agentId",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "eraId",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "section",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "brains",
+                "sessions",
+                "dreams",
+                "tiddle",
+                "working",
+                "handoffs",
+                "evidence"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "title": {
+                            "type": "string"
+                          },
+                          "content": {
+                            "type": "string"
+                          },
+                          "revision": {
+                            "type": "integer",
+                            "minimum": 0
+                          },
+                          "sourceRefs": {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          },
+                          "at": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "title",
+                          "content"
+                        ]
+                      }
+                    },
+                    "nextOffset": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "items",
+                    "nextOffset"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid input"
+          },
+          "403": {
+            "description": "Operator required"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "Stale revision, unsafe legacy data or work in progress"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -20113,6 +20889,22 @@
               "additionalProperties": true
             },
             "description": "Prior attachment references retained across context rebuilding."
+          },
+          "studders": {
+            "type": "object",
+            "required": [
+              "brain",
+              "session"
+            ],
+            "properties": {
+              "brain": {
+                "$ref": "#/components/schemas/ArchiveStudderProof"
+              },
+              "session": {
+                "$ref": "#/components/schemas/ArchiveStudderProof"
+              }
+            },
+            "additionalProperties": false
           }
         },
         "additionalProperties": false
@@ -20233,7 +21025,6 @@
           "sessionId",
           "agentId",
           "updatedAt",
-          "turnCount",
           "archived"
         ],
         "properties": {
@@ -20256,7 +21047,8 @@
           },
           "turnCount": {
             "type": "integer",
-            "minimum": 0
+            "minimum": 0,
+            "description": "Returned by default; omitted with summaryOnly=true."
           },
           "archived": {
             "type": "boolean"
@@ -20283,6 +21075,11 @@
           },
           "summary": {
             "type": "string"
+          },
+          "chatTurnCount": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Returned by default; omitted with summaryOnly=true."
           }
         },
         "additionalProperties": true
@@ -23540,6 +24337,40 @@
               }
             ]
           },
+          "broadcast": {
+            "type": "object",
+            "description": "Runtime delivery metadata for operator broadcasts, not a client-supplied field or a grant of authority.",
+            "required": [
+              "sender",
+              "authority",
+              "mode",
+              "audience"
+            ],
+            "properties": {
+              "sender": {
+                "type": "string",
+                "enum": [
+                  "operator"
+                ]
+              },
+              "authority": {
+                "type": "string",
+                "enum": [
+                  "operator"
+                ]
+              },
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "message"
+                ]
+              },
+              "audience": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          },
           "cancelRequested": {
             "type": "boolean",
             "description": "For running work, cancellation is requested before terminal status is recorded."
@@ -26089,6 +26920,158 @@
             }
           }
         ]
+      },
+      "AgentModelSelectionWrite": {
+        "type": "object",
+        "properties": {
+          "connectionId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reasoningEffort": {
+            "type": "string"
+          },
+          "thinkingMode": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "default",
+              "disabled",
+              "adaptive",
+              "enabled",
+              "between_tools",
+              null
+            ],
+            "description": "Anthropic native thinking mode, independent of effort. Null is legacy effort-based selection; default omits thinking. Omitted mode retains an existing same-model selection, or resets to legacy on model change. Supported modes and efforts are advertised on catalogue models."
+          },
+          "temperature": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 2
+          },
+          "autoReasoning": {
+            "type": "boolean",
+            "description": "Per-agent opt-in independent of reasoningEffort. Defaults to false, retains the prior value if omitted even across model switches."
+          }
+        },
+        "additionalProperties": true
+      },
+      "ToolReasoningEffort": {
+        "type": "string",
+        "enum": [
+          "off",
+          "minimal",
+          "low",
+          "medium",
+          "high",
+          "ultra",
+          "xhigh",
+          "max"
+        ]
+      },
+      "ToolReasoningOverride": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "connectionId",
+          "toolName",
+          "effort"
+        ],
+        "properties": {
+          "connectionId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1,
+            "description": "Null for a native tool; otherwise the exact MCP or Mod connection ID."
+          },
+          "toolName": {
+            "type": "string",
+            "minLength": 1,
+            "description": "A listed native tool or exact external operation, never the native mcp_call wrapper."
+          },
+          "effort": {
+            "$ref": "#/components/schemas/ToolReasoningEffort"
+          }
+        }
+      },
+      "ToolReasoningWrite": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "connectionId",
+          "toolName",
+          "effort"
+        ],
+        "properties": {
+          "connectionId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1,
+            "description": "Null for a native tool; otherwise the exact MCP or Mod connection ID."
+          },
+          "toolName": {
+            "type": "string",
+            "minLength": 1,
+            "description": "A listed native tool or exact external operation, never the native mcp_call wrapper."
+          },
+          "effort": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ToolReasoningEffort"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null removes the override."
+          }
+        }
+      },
+      "ToolReasoningSettings": {
+        "type": "object",
+        "required": [
+          "ok",
+          "overrides",
+          "nativeTools",
+          "efforts"
+        ],
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "overrides": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ToolReasoningOverride"
+            }
+          },
+          "nativeTools": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "efforts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ToolReasoningEffort"
+            }
+          }
+        }
       },
       "ModelSelectionWrite": {
         "type": "object",
@@ -32367,6 +33350,121 @@
           }
         },
         "additionalProperties": false
+      },
+      "ArchiveStudderProof": {
+        "type": "object",
+        "required": [
+          "status",
+          "reason",
+          "elapsedMs",
+          "candidates",
+          "selected",
+          "bytes",
+          "timedOut",
+          "failed",
+          "suggestions"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "surfaced",
+              "no_matches",
+              "timed_out",
+              "failed",
+              "skipped",
+              "omitted",
+              "unavailable"
+            ]
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "elapsedMs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "candidates": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "selected": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "timedOut": {
+            "type": "boolean"
+          },
+          "failed": {
+            "type": "boolean"
+          },
+          "suggestions": {
+            "type": "array",
+            "items": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "required": [
+                    "id",
+                    "title"
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "title": {
+                      "type": "string"
+                    }
+                  },
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "ref",
+                    "excerpt"
+                  ],
+                  "properties": {
+                    "ref": {
+                      "type": "string"
+                    },
+                    "excerpt": {
+                      "type": "string"
+                    },
+                    "speaker": {
+                      "type": "string"
+                    },
+                    "at": {
+                      "type": "string"
+                    }
+                  },
+                  "additionalProperties": false
+                }
+              ]
+            }
+          }
+        },
+        "additionalProperties": false,
+        "description": "Selected counts precede final prompt admission. Bytes include framing in dispatched context, not proof of use. Missing measurements are null. Timeout/failure can coexist with partial results."
       }
     },
     "securitySchemes": {

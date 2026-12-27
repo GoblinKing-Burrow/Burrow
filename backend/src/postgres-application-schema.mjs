@@ -1,7 +1,10 @@
+import { POSTGRES_MEMORY_ERAS_SCHEMA_SQL } from './postgres-memory-era-store.mjs';
+import { POSTGRES_INNER_SELF_SQL } from './inner-self-schema.mjs';
 import { AGENT_HISTORY_RUNS_SQL } from './agent-history-runs.mjs';
 import { POSTGRES_AGENT_HISTORY_SQL } from './agent-history-sql.mjs';
 import { POSTGRES_WORKFLOW_WEBHOOK_SQL } from './workflow-webhook.mjs';
 import { POSTGRES_SESSION_UUID_SQL } from './postgres-session-schema.mjs';
+import { POSTGRES_AUTO_REASONING_SQL } from './postgres-auto-reasoning.mjs';
 import { POSTGRES_QUOTA_SQL } from './postgres-quota-observations.mjs';
 import { REPORTING_VIEWS_SQL } from './postgres-reporting-views.mjs';
 import { POSTGRES_TASK_FOCUS_SQL } from './postgres-task-focus.mjs';
@@ -663,4 +666,7 @@ ALTER TABLE scheduled_jobs ADD COLUMN destination_mod_id TEXT, ADD COLUMN destin
 ` },
   { version: 157, name: 'image-usage-subsets', sql: POSTGRES_IMAGE_USAGE_SQL },
   { version: 158, name: 'quota-observations', sql: POSTGRES_QUOTA_SQL },
+  { version: 159, name: 'auto-reasoning', sql: POSTGRES_AUTO_REASONING_SQL },
+  { version: 160, name: 'inner-self', sql: POSTGRES_INNER_SELF_SQL },
+  { version: 161, name: 'memory-eras', sql: POSTGRES_MEMORY_ERAS_SCHEMA_SQL },
 ]);

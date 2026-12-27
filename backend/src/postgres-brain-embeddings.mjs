@@ -180,14 +180,14 @@ export class PostgresBrainEmbeddings {
    locked=(await client.query("SELECT pg_try_advisory_lock(hashtextextended(current_schema() || ':brain-embedding-worker',0)) AS locked")).rows[0].locked;
    if(sessionLost && !this.stopped)throw new Error('brain_embedding_worker_session_lost');
    if(!locked || controller.signal.aborted) return;
-   await this.drainOwned(controller.signal);
+   await this.drainOwned(controller.signal,client);
    if(sessionLost && !this.stopped)throw new Error('brain_embedding_worker_session_lost');
   } finally {
    if(locked) await client.query("SELECT pg_advisory_unlock(hashtextextended(current_schema() || ':brain-embedding-worker',0))").then(()=>this.operationalState('unlock',null),error=>{if(!this.stopped)this.operationalState('unlock',error);});
    await client.end().then(()=>this.operationalState('session_close',null),error=>{if(!this.stopped)this.operationalState('session_close',error);});this.active.delete(controller);
   }
  }
- async drainOwned(signal) {
+ async drainOwned(signal,owner) {
   // Persistent jobs are authoritative. No total batch cap; next-attempt time
   // supplies durable retry/backoff and process restart recovery.
   while(!signal.aborted) {
@@ -197,7 +197,13 @@ export class PostgresBrainEmbeddings {
    if(!row) return;
    let phase='provider';
    try {
-    const vector=embeddingVector(await this.provider.embed({connectionId:s.connection_id,model:s.model,text:row.title+'\n'+row.content,signal}));
+    const embed=()=>this.provider.embed({connectionId:s.connection_id,model:s.model,text:row.title+'\n'+row.content,signal});
+    const result=this.memoryEras ? await this.memoryEras.during(row.agent_id,async()=>{
+     const active=await this.pool.query('SELECT 1 FROM brain_memories WHERE agent_id=$1 AND id=$2 AND revision=$3 AND title=$4 AND content=$5 AND deleted_at IS NULL',[row.agent_id,row.id,row.revision,row.title,row.content]);
+     return active.rowCount ? embed() : null;
+    },owner) : await embed();
+    if(result===null && this.memoryEras)continue;
+    const vector=embeddingVector(result);
     if(signal.aborted) return;
     this.operationalState('provider',null,{operation:'index'});
     phase='persistence';
@@ -229,7 +235,7 @@ export class PostgresBrainEmbeddings {
  }
  // No provider call for empty scopes. Automatic embedding of message text
  // needs both consents; previous messages never leave the local matcher.
- async suggest({agentId,sessionId,query,recent,signal,deadline,embed=(provider,input)=>provider.embed(input)}) {
+ async suggest({agentId,sessionId,query,recent,signal,deadline,onSkip,embed=(provider,input)=>provider.embed(input)}) {
   const read=(sql,args)=>archiveReadQuery(this.pool,sql,args,{signal,deadline});
   const s=(await read(`SELECT s.*, EXISTS(SELECT 1 FROM brain_embedding_vectors v
    WHERE v.agent_id=$1 AND v.generation=s.generation) AS indexed,
@@ -243,11 +249,11 @@ export class PostgresBrainEmbeddings {
    // Avoid triggering index maintenance during prompt construction. A changed
    // connection is reconciled by the ordinary worker/search before reuse.
    const valid=async()=>fingerprint(await this.models.get(s.connection_id))===s.connection_fingerprint;
-   if(!await valid()) return [];
+   if(!await valid()) { onSkip?.(); return []; }
    signal.throwIfAborted();
    vector=embeddingVector(await embed(this.provider,{connectionId:s.connection_id,model:s.model,text:query,query:true,signal},s.generation));
    signal.throwIfAborted();
-   if(!await valid()) return [];
+   if(!await valid()) { onSkip?.(); return []; }
   }
   // Final live snapshot after inference: tombstones, revisions, settings and
   // tenant are checked together. JSON avoids pg's per-element array parser.
