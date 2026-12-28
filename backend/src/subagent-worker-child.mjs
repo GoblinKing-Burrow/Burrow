@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { bindTraceReader } from './postgres-trace-store.mjs';
+import { bindSubagentPersistence } from './postgres-subagent-store.mjs';
 import { resolveModelConfig } from './config.mjs';
 import { PostgresModelSettingsStore } from './postgres-model-settings-store.mjs';
 import { settingsKeyFromEnvironment } from './settings-key.mjs';
@@ -29,6 +31,8 @@ async function main() {
   const payload = JSON.parse(await readFile(payloadPath, 'utf8'));
   const childArgs = payload.args || payload;
   const pool = createPostgresPool();
+  if (childArgs.traceMount) bindTraceReader({...childArgs.traceMount,pool});
+  if (childArgs.subagentScope) bindSubagentPersistence({pool,dataRoot:childArgs.dataRoot,scope:childArgs.subagentScope});
   const conversationStore = new PostgresSessionStore({ pool });
   if (childArgs.modelConfig?.connectionId) {
     const selected = childArgs.modelConfig;
