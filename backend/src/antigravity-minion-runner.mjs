@@ -39,7 +39,7 @@ export async function runAntigravityMinion({ id, task, reviewerView, preserveTer
   const authority = conversationAuthority({ store, agentId: owner.agentId });
   const persisted = (await store.getMetadata?.({ agentId: owner.agentId, sessionId: childSessionId }))?.antigravitySession;
   const saved = persisted || continuation;
-  if (saved && (!saved.sessionId || saved.state === 'running' || saved.target?.kind !== target.kind || saved.target?.root !== target.root
+  if (saved && (!saved.sessionId || saved.state === 'running' || saved.cleanupUnconfirmed || saved.target?.kind !== target.kind || saved.target?.root !== target.root
     || saved.executionHost?.kind !== host.kind || saved.executionHost?.providerId !== host.providerId
     || saved.executionHost?.targetId !== host.targetId)) return { ...base, ok: false, summary: 'Antigravity session cannot be continued safely.', blockers: ['antigravity_session_unavailable'], warnings: [], sideEffectsApplied: false };
   const block = (code, summary) => ({ ...base, ok: false, summary, blockers: [code], warnings: [], sideEffectsApplied: false });
@@ -76,6 +76,10 @@ export async function runAntigravityMinion({ id, task, reviewerView, preserveTer
   }
   const session = { ...(saved || {}), sessionId: saved?.sessionId || null, target,
     executionHost: host, executionTargetId: parentExecutionContext?.selectedExecutionTargetId || parentExecutionContext?.defaultExecutionTargetId || 'default', executionPolicy: policy, state: 'running' };
+  delete session.launchStatus;
+  delete session.launchWarning;
+  delete session.spawned;
+  delete session.sideEffectsApplied;
   const save = async patch => {
     Object.assign(session, patch);
     await store.updateMetadata({ agentId: owner.agentId, sessionId: childSessionId, update: old => ({ ...old, harness: 'antigravity', antigravitySession: { ...session } }) });
@@ -95,7 +99,13 @@ export async function runAntigravityMinion({ id, task, reviewerView, preserveTer
     if (!remote) spawned = true;
     const result = await acpRunner({ ...(remote
       ? { openProcess: async () => {
-        const child = await remoteAdapter.openRemoteAntigravityProcess(controller, host.targetId, target.root, { profileKey, credential: connected.credential });
+        let child;
+        try {
+          child = await remoteAdapter.openRemoteAntigravityProcess(controller, host.targetId, target.root, { profileKey, credential: connected.credential, signal });
+        } catch (error) {
+          if (error?.launchStatus !== 'rejected') spawned = null;
+          throw error;
+        }
         spawned = true;
         return child;
       } }
@@ -124,7 +134,11 @@ export async function runAntigravityMinion({ id, task, reviewerView, preserveTer
   } catch (error) {
     if (outcome?.ok) outcome = { ok: false };
     const code = signal?.aborted ? 'antigravity_cancelled' : error?.code || 'antigravity_native_run_failed';
-    await save({ state: signal?.aborted ? 'interrupted' : 'failed' }).catch(() => {});
+    const cleanupUnconfirmed = remote && outcome?.cleanupUnconfirmed === true;
+    const launch = spawned === null ? { spawned, sideEffectsApplied: null, launchStatus: 'unknown',
+      launchWarning: 'Remote launch unconfirmed. The process may still be running and a follow-up could overlap it. No ACP prompt was sent.' } : {};
+    await save(cleanupUnconfirmed ? { state: 'running', cleanupUnconfirmed: true }
+      : { ...launch, state: signal?.aborted ? 'interrupted' : 'failed' }).catch(() => {});
     const summary = code === 'antigravity_acp_model_unavailable' || code === 'antigravity_acp_model_pin_unverified'
       ? 'Antigravity could not confirm the exact selected model. Rediscover models for this connection or select another model for a new Minion.'
       : code === 'antigravity_acp_authentication_required'
@@ -132,7 +146,10 @@ export async function runAntigravityMinion({ id, task, reviewerView, preserveTer
       : code === 'antigravity_executable_unavailable'
         ? 'Antigravity CLI unavailable on the execution host. Install the official Antigravity CLI on that host.'
         : 'Antigravity minion failed.';
-    return { ...base, ok: false, summary, blockers: [code], warnings: [], sideEffectsApplied: null, cancelled: Boolean(signal?.aborted), spawned };
+    return { ...base, ok: false, ...launch,
+      summary: launch.launchWarning ? `${summary} ${launch.launchWarning}` : summary,
+      blockers: cleanupUnconfirmed ? [code, 'antigravity_cleanup_failed'] : [code],
+      warnings: launch.launchWarning ? [launch.launchWarning] : [], sideEffectsApplied: null, cancelled: Boolean(signal?.aborted), spawned };
   } finally {
     await cleanup?.().catch(() => {});
     telemetry?.finish?.(outcome, { cancelled: Boolean(signal?.aborted) });

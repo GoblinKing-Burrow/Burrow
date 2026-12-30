@@ -1,3 +1,4 @@
+import { FILE_MUTATIONS } from './workspace-tool-capabilities.mjs';
 import { MAX_REMOTE_TARGET_ID } from './execution-host-identity.mjs';
 import { minionOmissions } from './minion-omissions.mjs';
 import { projectModelRecoveryMetadata } from './model-recovery-projection.mjs';
@@ -220,8 +221,10 @@ export function summarizeToolResults(toolResults = []) {
     spawnRequestKey: toolResult.spawnRequestKey || undefined,
     reused: toolResult.reused === true || undefined,
     status: toolResult.status || undefined,
-    spawned: toolResult.spawned === true || undefined,
-    sideEffectsApplied: toolResult.sideEffectsApplied === true || undefined,
+    ...(toolResult.launchStatus === 'unknown' && toolResult.spawned === null
+      ? { spawned: null, launchStatus: 'unknown', launchWarning: toolResult.launchWarning }
+      : { spawned: toolResult.spawned === true || undefined }),
+    sideEffectsApplied: toolResult.launchStatus === 'unknown' ? null : toolResult.sideEffectsApplied === true || undefined,
     senderAgentId: toolResult.senderAgentId || undefined,
     recipientAgentId: toolResult.recipientAgentId || undefined,
     sourceSessionId: toolResult.sourceSessionId || undefined,
@@ -447,7 +450,7 @@ export function changedPathsFromToolResults(toolResults = []) {
       for (const filePath of toolResult.changedFiles || []) if (!changed.includes(filePath)) changed.push(filePath);
       continue;
     }
-    if (!toolResult || (!toolResult.ok && toolResult.sideEffectsApplied !== true) || !['files_write', 'files_edit', 'files_patch'].includes(toolResult.tool)) continue;
+    if (!toolResult || (!toolResult.ok && toolResult.sideEffectsApplied !== true) || !FILE_MUTATIONS.includes(toolResult.tool)) continue;
     const paths = toolResult.tool === 'files_patch'
       ? (toolResult.changedFiles || toolResult.touchedFiles || [])
       : [toolResult.filePath].filter(Boolean);
@@ -481,7 +484,7 @@ export function accumulateToolConsequences(aggregate, results = []) {
 function discoveryOnlyFromToolResults(toolResults = []) {
   const successful = (toolResults || []).filter((result) => result?.ok);
   if (!successful.some((result) => result.tool === 'shell_exec')) return false;
-  return !successful.some((result) => ['files_read', 'spawn_subagent', 'files_write', 'files_edit', 'files_patch'].includes(result.tool));
+  return !successful.some((result) => ['files_read', 'spawn_subagent', ...FILE_MUTATIONS].includes(result.tool));
 }
 
 export function buildOutcome({ decision = null, sessionId = null, session = null, backgroundWork = null, workResult = null, proposal = null, memoryIntent = null, model = null, recentFiles = [], chatToolLoop = null } = {}) {

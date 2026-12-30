@@ -685,7 +685,7 @@ async function createAgent(body = {}) {
     // Materialize the normal identity documents before Inner Self can reserve
     // orientation. A new agent must answer alongside a complete profile, not
     // race profile setup with a catalog-default model.
-    await postgresApplication.stores.profiles.ensure(agent);
+    await postgresApplication.stores.profiles.ensure(agent.id);
     postgresApplication.stores.innerSelf.wake();
     return { ok: true, agent, context: { agentWorkspaceRoot: context.agentWorkspaceRoot, agentDataRoot: context.agentDataRoot, skillsRoot: context.skillsRoot } };
   } catch (error) {
@@ -868,6 +868,7 @@ async function authorizeRequest(req, res, url) {
   const runtime = await runtimeConfig();
   const auth = runtime.ui || {};
   const mode = auth.authMode || 'none';
+  if (url.pathname === '/api/operator/broadcast') req.broadcastRealm = [mode, mode === 'oidc' ? auth.oidc?.issuer : null];
   const scopedRequest = url.pathname === '/api/mod-management/secret-reference-pages'
     || url.pathname === '/api/mod-management/operations' || url.pathname.startsWith('/api/mod-management/operations/');
   if (scopedRequest && mode === 'none') req.referenceScope = [mode];

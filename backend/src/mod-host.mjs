@@ -1,3 +1,5 @@
+import { MOD_FILESYSTEM_TOOLS } from './workspace-tool-capabilities.mjs';
+import { beginNativeAdmission } from './codex-remote-process.mjs';
 import { observeMod, recordMod, modScope, childObservation } from './mod-observability.mjs';
 import { executionHostRows, validRemoteTargetId } from './execution-host-identity.mjs';
 import { checkPromptEnvelope } from './request-resource-budgets.mjs';
@@ -46,7 +48,6 @@ function capabilityErrorEnvelope(error, fallback = 'mod_capability_failed') {
 }
 
 const HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
-const NATIVE_FILESYSTEM_TOOLS = new Set(['files_read', 'files_list', 'files_find', 'files_inspect', 'files_search', 'files_write', 'files_edit']);
 const TRACEPARENT = /^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$/;
 function traceContextCarrier(value) {
   if (value == null) return null;
@@ -646,7 +647,13 @@ export function startModHost({ mod, store, logger = console, systemCapability = 
       return;
     }
     if (message?.type === 'store-request') {
-      serviceStoreRequest(message);
+      const write = serviceStoreRequest(message);
+      const writes = pending.get(message.parentInvocationId)?.threadLifecycle?.writes;
+      if (writes && message.scope === 'settings' && ['set', 'compareAndSet'].includes(message.method)) {
+        writes.add(write);
+        const done = () => writes.delete(write);
+        write.then(done, done);
+      }
       return;
     }
     if (message?.type === 'mod-observation') {
@@ -832,6 +839,7 @@ export function startModHost({ mod, store, logger = console, systemCapability = 
     if (message?.type !== 'result') return;
     const entry = pending.get(message.requestId);
     if (!entry) return;
+    if (entry.threadLifecycle) entry.threadLifecycle.awaitingReply = false;
     pending.delete(message.requestId);
     cancelInvocationCapabilities(message.requestId);
     clearTimeout(entry.timer);
@@ -968,8 +976,10 @@ export function startModHost({ mod, store, logger = console, systemCapability = 
         });
       },
       async codexRpc(request) {
+        const opening = beginNativeAdmission(request);
         if (!modAuthority) throw hostError('mod_authority_forbidden');
         await modAuthority.assertAllowed(mod.id, 'execution-provider-v1');
+        opening?.signal?.throwIfAborted();
         if (admissionsPaused || !systemControllerReady || closing || stopped || !child.connected) throw hostError('codex_controller_unavailable');
         if (!['codex.open', 'codex.write', 'codex.read', 'codex.close', 'claude.open', 'claude.write', 'claude.read', 'claude.close', 'gemini.open', 'gemini.write', 'gemini.read', 'gemini.close', 'antigravity.open', 'antigravity.login', 'antigravity.read', 'antigravity.write', 'antigravity.close', 'antigravity.status', 'antigravity.clear-sign-in'].includes(request?.method)) throw hostError('codex_method_invalid');
         const requestId = randomUUID();
@@ -995,6 +1005,7 @@ export function startModHost({ mod, store, logger = console, systemCapability = 
           }, Math.min(finiteTimeout(routeTimeoutMs, DEFAULT_MOD_ROUTE_TIMEOUT_MS),
             action === 'read' && entry.proofMatches ? 5000 : Infinity));
           pendingCodex.set(requestId, entry);
+          if (opening) opening.dispatched = true;
           child.send({ type: 'system-controller-codex', protocol: systemCapability, controllerInstanceId, requestId, request }, error => {
             if (!error || pendingCodex.get(requestId) !== entry) return;
             entry.clientSettled = true;
@@ -1139,7 +1150,7 @@ export function startModHost({ mod, store, logger = console, systemCapability = 
         const parentRunId = String(request.parentRunId || '');
         const toolCallId = String(request.toolCallId || '');
         const tool = String(request.operation?.tool || '');
-        if (!operationId || !validRemoteTargetId(targetId) || !parentRunId || !toolCallId || !NATIVE_FILESYSTEM_TOOLS.has(tool)) return Promise.reject(hostError('remote_filesystem_request_invalid'));
+        if (!operationId || !validRemoteTargetId(targetId) || !parentRunId || !toolCallId || !MOD_FILESYSTEM_TOOLS.includes(tool)) return Promise.reject(hostError('remote_filesystem_request_invalid'));
         let operation;
         const traceContext = traceContextCarrier(request.traceContext);
         const telemetryConfiguration = remoteTelemetryConfiguration(request.telemetryConfiguration);
@@ -1180,7 +1191,7 @@ export function startModHost({ mod, store, logger = console, systemCapability = 
     const phase = routeId?.startsWith('tool:') ? 'host.tool' : routeId?.startsWith('route-') ? 'host.route' : 'host.invoke';
     return observeMod(modId, phase, () => invokeObserved(routeId, request, options));
   }
-  async function invokeObserved(routeId, request, { abortSignal = null, onContinuityRecall = null } = {}) {
+  async function invokeObserved(routeId, request, { abortSignal = null, threadLifecycle, onContinuityRecall = null } = {}) {
     if (admissionsPaused) throw Object.assign(hostError('mod_busy'), { statusCode: 409 });
     if (abortSignal?.aborted) throw hostError('mod_tool_cancelled');
     if (stopped || closing || !child.connected) throw hostError('mod_host_unavailable', mod.id);
@@ -1213,8 +1224,9 @@ export function startModHost({ mod, store, logger = console, systemCapability = 
       const contextRecipient = routeId === 'shared-context' && typeof request?.agentId === 'string' && request.agentId
         ? Object.freeze({ agentId: request.agentId, sessionId: typeof request?.sessionId === 'string' ? request.sessionId : null })
         : null;
-      pending.set(requestId, { observation: modScope(), resolve: succeed, reject: fail, completed, timer, routeId, abortSignal, cancel, onContinuityRecall, contextRecipient, trustedCaller: routeId?.startsWith('tool:') ? Object.freeze({ ...(request?.caller || {}) }) : null });
+      pending.set(requestId, { threadLifecycle, observation: modScope(), resolve: succeed, reject: fail, completed, timer, routeId, abortSignal, cancel, onContinuityRecall, contextRecipient, trustedCaller: routeId?.startsWith('tool:') ? Object.freeze({ ...(request?.caller || {}) }) : null });
       if (abortSignal?.aborted) { cancel(); return; }
+      if (threadLifecycle) threadLifecycle.awaitingReply = true;
       child.send({ type: 'invoke', requestId, routeId, request }, (error) => {
         if (!error || !pending.has(requestId)) return;
         pending.delete(requestId);

@@ -1,7 +1,7 @@
 import './exportWorkspace.css';
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { api, downloadExport, importExport } from '../../app/api';
+import { api, downloadExport, importExport, importReceipt } from '../../app/api';
 import { useConfirm } from '../../app/ConfirmDialog';
 import { Field, SettingSection } from './SettingsPrimitives';
 
@@ -64,6 +64,9 @@ export function ExportSettings({ overflowTarget }: { overflowTarget?: HTMLElemen
   const [selected, setSelected] = useState<string[]>(['settings']);
   const [password, setPassword] = useState('');
   const [state, setState] = useState<'idle' | 'loading' | 'exporting'>('loading');
+  type Receipt = ReturnType<typeof importReceipt>;
+  const [attempt, setAttempt] = useState<{ success: boolean; receipt: Receipt } | null>(null);
+  const [exportError, setExportError] = useState('');
   const [error, setError] = useState('');
   const [importPayload, setImportPayload] = useState('');
   const [importName, setImportName] = useState('');
@@ -85,7 +88,7 @@ export function ExportSettings({ overflowTarget }: { overflowTarget?: HTMLElemen
         setState('idle');
       })
       .catch((reason) => {
-        setError(reason instanceof Error ? reason.message : 'Could not load export options.');
+        setExportError(reason instanceof Error ? reason.message : 'Could not load export options.');
         setState('idle');
       });
   }, []);
@@ -96,7 +99,7 @@ export function ExportSettings({ overflowTarget }: { overflowTarget?: HTMLElemen
   const exportBundle = async () => {
     if (!selected.length || (sensitive && password.length < 12)) return;
     setState('exporting');
-    setError('');
+    setExportError('');
     try {
       const result = await downloadExport(selected, sensitive ? password : undefined);
       const url = URL.createObjectURL(result.blob);
@@ -107,7 +110,7 @@ export function ExportSettings({ overflowTarget }: { overflowTarget?: HTMLElemen
       URL.revokeObjectURL(url);
       setPassword('');
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : 'Could not create export.');
+      setExportError(reason instanceof Error ? reason.message : 'Could not create export.');
     } finally {
       setState('idle');
     }
@@ -118,6 +121,7 @@ export function ExportSettings({ overflowTarget }: { overflowTarget?: HTMLElemen
     const inputs = JSON.stringify([payload, passwordValue, conflictPolicy]);
     setPreviewedInputs(null);
     setImportPreview(null);
+    setAttempt(null);
     setError('');
     setImportState('previewing');
     try {
@@ -144,6 +148,7 @@ export function ExportSettings({ overflowTarget }: { overflowTarget?: HTMLElemen
   const readImportFile = async (file?: File) => {
     if (!file) return;
     const sequence = ++previewSequence.current;
+    setAttempt(null);
     setError('');
     setImportState('previewing');
     setImportPreview(null);
@@ -195,14 +200,16 @@ export function ExportSettings({ overflowTarget }: { overflowTarget?: HTMLElemen
         !mounted.current
       )
         return;
+      setAttempt(null);
       setError('');
       setImportState('importing');
-      await importExport({
+      const result = await importExport({
         payload: importPayload,
         ...(importPassword ? { password: importPassword } : {}),
         confirm: true,
         conflictPolicy,
       });
+      setAttempt({ success: true, receipt: importReceipt(result) });
       setImportPayload('');
       setImportName('');
       setImportPassword('');
@@ -211,6 +218,8 @@ export function ExportSettings({ overflowTarget }: { overflowTarget?: HTMLElemen
       setPasswordNeeded(false);
       if (importInput.current) importInput.current.value = '';
     } catch (reason) {
+      const receipt = (reason as { importReceipt?: Receipt } | null)?.importReceipt;
+      if (receipt) setAttempt({ success: false, receipt });
       setError(importErrorMessage(reason));
     } finally {
       applying.current = false;
@@ -283,6 +292,11 @@ export function ExportSettings({ overflowTarget }: { overflowTarget?: HTMLElemen
             {state === 'exporting' ? 'Creating export…' : 'Download export'}
           </button>
         </div>
+        {exportError && (
+          <p className="settings-error" role="alert">
+            {exportError}
+          </p>
+        )}
       </SettingSection>
       {(() => {
         const importSection = (
@@ -379,6 +393,43 @@ export function ExportSettings({ overflowTarget }: { overflowTarget?: HTMLElemen
                 >
                   {importState === 'importing' ? 'Importing…' : 'Import export'}
                 </button>
+              </div>
+            )}
+            {attempt && (
+              <div className="import-preview" role="status" style={{ overflowWrap: 'anywhere' }}>
+                <strong>{attempt.success ? 'Import complete' : 'Last import attempt'}</strong>
+                {attempt.receipt && (
+                  <>
+                    {attempt.receipt.completed.length ? (
+                      <>
+                        Saved this attempt:
+                        <ul>
+                          {attempt.receipt.completed.map(({ item, deleted }, index) => (
+                            <li key={index}>
+                              {deleted
+                                ? item.replace(/^model-connections:delete:/, 'Deleted connection: ')
+                                : item
+                                    .replace(/^model-catalog-refresh:/, 'Refreshed model catalog: ')
+                                    .replace(/^model-connections:/, 'Model connection: ')}
+                            </li>
+                          ))}
+                        </ul>
+                      </>
+                    ) : (
+                      <span>No changes reported this attempt.</span>
+                    )}
+                    {attempt.receipt.skipped > 0 && <span>Skipped: {attempt.receipt.skipped}</span>}
+                    {attempt.receipt.failed && (
+                      <span>
+                        Failed:{' '}
+                        {attempt.receipt.failed.replace(
+                          /^model-connections:/,
+                          'Model connection: ',
+                        )}
+                      </span>
+                    )}
+                  </>
+                )}
               </div>
             )}
             {error && (
