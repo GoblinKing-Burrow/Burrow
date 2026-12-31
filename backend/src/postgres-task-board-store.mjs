@@ -4,7 +4,7 @@ import { continuityOwner } from './postgres-continuity-owner.mjs';
 import { taskArchiveState } from './task-archive-state.mjs';
 import { normalizePostgresPool } from './postgres-foundation.mjs';
 import { randomUUID } from "node:crypto";
-import { TASK_STATUSES, TASK_PRIORITIES } from "./task-board-store.mjs";
+import { TASK_STATUSES, TASK_PRIORITIES, validBoardId } from "./task-board-store.mjs";
 import { TaskBoardAuditStore } from './task-board-audit-store.mjs';
 export { TASK_STATUSES, TASK_PRIORITIES };
 import {
@@ -18,7 +18,7 @@ const text = (v) => String(v ?? "").trim();
 const now = () => new Date().toISOString();
 const id = (v, field) => {
   const s = text(v);
-  if (!/^[A-Za-z0-9._-]{1,96}$/.test(s)) throw new Error(`${field}_invalid`);
+  if (!validBoardId(s)) throw new Error(`${field}_invalid`);
   return s;
 };
 const parseJson = (v) => {
@@ -677,7 +677,17 @@ export class PostgresTaskBoardStore {
         "UPDATE task_board_tasks SET execution_json=$1::jsonb,updated_at=$2 WHERE id=$3",
         [json(receipt), stamp, current.id],
       );
-      await this.audit.append(c, current.id, 'execution_started', { ...audit, at: stamp, sessionId: receipt.sessionId, runId: receipt.runId, details: { agentId: receipt.agentId, ...(workflowWait ? { workflowWaitId: workflowWait.id, eventId: execution.eventId, checkpoint: workflowWait.checkpoint } : {}) } });
+      // A Core API caller can have a different run (or no run) from the assigned worker.
+      await this.audit.append(c, current.id, 'execution_started', {
+        actor: audit.actor, at: stamp,
+        sessionId: audit.coreApi ? audit.sessionId : receipt.sessionId,
+        runId: audit.coreApi ? audit.runId : receipt.runId,
+        details: {
+          agentId: receipt.agentId,
+          ...(audit.coreApi ? { ownerModId: audit.coreApi.ownerModId, executionSessionId: receipt.sessionId, executionRunId: receipt.runId } : {}),
+          ...(workflowWait ? { workflowWaitId: workflowWait.id, eventId: execution.eventId, checkpoint: workflowWait.checkpoint } : {}),
+        },
+      });
       return { ...await this.getTask(current.id, c), ...(workflowWait ? { workflowWait: waitRow(workflowWait), workflowWaitAdmitted: true } : {}) };
     });
   }
