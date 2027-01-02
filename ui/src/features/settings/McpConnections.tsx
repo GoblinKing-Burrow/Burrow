@@ -14,7 +14,11 @@ import {
   type HttpHeaderRow,
 } from './McpHttpHeaders';
 
-type McpTool = { name: string; description?: string | null; inputSchema?: Record<string, unknown> };
+type McpTool = {
+  name: string;
+  description?: string | null;
+  inputSchema?: Record<string, unknown>;
+};
 type McpEnvironmentVariable = { name: string; configured: boolean };
 type EnvironmentRow = McpEnvironmentVariable & { value: string };
 type McpConnection = {
@@ -83,7 +87,9 @@ export function McpConnections({ overflowTarget }: { overflowTarget?: HTMLElemen
   const load = async (afterSave = false) => {
     try {
       const result = await api<{ connections: McpConnection[] }>('/api/settings/mcp-connections');
-      setConnections(result.connections ?? []);
+      setConnections(
+        (result.connections ?? []).filter((connection) => !isModManagedMcpConnection(connection)),
+      );
       setInventoryState('ready');
       setError('');
       if (savedRefreshPending) {
@@ -132,7 +138,10 @@ export function McpConnections({ overflowTarget }: { overflowTarget?: HTMLElemen
         connection.command ?? '',
         (connection.args ?? []).join('\n'),
         '',
-        (connection.environmentVariables ?? []).map((variable) => ({ ...variable, value: '' })),
+        (connection.environmentVariables ?? []).map((variable) => ({
+          ...variable,
+          value: '',
+        })),
         (connection.headerNames ?? []).map((name) => ({
           name,
           value: '',
@@ -338,66 +347,47 @@ export function McpConnections({ overflowTarget }: { overflowTarget?: HTMLElemen
     ) : (
       <div className="memory-connection-list">
         {connections.map((connection) => {
-          const modManaged = isModManagedMcpConnection(connection);
           const endpoint =
             connection.transport === 'stdio'
               ? [connection.command, ...(connection.args ?? [])].filter(Boolean).join(' ')
               : connection.baseUrl;
           return (
-            <article
-              className={`memory-connection${modManaged ? ' memory-connection-mod-managed' : ''}`}
-              key={connection.id}
-            >
-              {modManaged ? (
-                <div className="memory-connection-select">
-                  <strong>{connection.name}</strong>
-                  <small>
-                    {endpoint} · {connection.tools.length} tools · Managed by mod
-                  </small>
-                </div>
-              ) : (
+            <article className="memory-connection" key={connection.id}>
+              <button
+                type="button"
+                className="memory-connection-select"
+                aria-label={`Edit ${connection.name}`}
+                aria-pressed={editingId === connection.id}
+                onClick={() => {
+                  if (editingId !== connection.id) navigate(() => edit(connection));
+                }}
+                disabled={busy !== 'idle'}
+              >
+                <strong>{connection.name}</strong>
+                <small>
+                  {endpoint} · {connection.tools.length} tools
+                </small>
+              </button>
+              <div className="memory-connection-actions">
                 <button
-                  type="button"
-                  className="memory-connection-select"
-                  aria-label={`Edit ${connection.name}`}
-                  aria-pressed={editingId === connection.id}
-                  onClick={() => {
-                    if (editingId !== connection.id) navigate(() => edit(connection));
-                  }}
+                  className="secondary memory-edit"
+                  onClick={() => void discover(connection.id)}
                   disabled={busy !== 'idle'}
                 >
-                  <strong>{connection.name}</strong>
-                  <small>
-                    {endpoint} · {connection.tools.length} tools
-                  </small>
+                  {busy === 'discovering' ? 'Discovering…' : 'Discover tools'}
                 </button>
-              )}
-              {modManaged ? (
-                <span className="memory-connection-managed" aria-label="Read only">
-                  Mod managed · Read only
-                </span>
-              ) : (
-                <div className="memory-connection-actions">
-                  <button
-                    className="secondary memory-edit"
-                    onClick={() => void discover(connection.id)}
-                    disabled={busy !== 'idle'}
-                  >
-                    {busy === 'discovering' ? 'Discovering…' : 'Discover tools'}
-                  </button>
-                  <button
-                    className="memory-delete"
-                    onClick={() => {
-                      if (editingId === connection.id) navigate(() => void remove(connection));
-                      else void remove(connection);
-                    }}
-                    aria-label={`Delete ${connection.name}`}
-                    title="Delete"
-                  >
-                    ×
-                  </button>
-                </div>
-              )}
+                <button
+                  className="memory-delete"
+                  onClick={() => {
+                    if (editingId === connection.id) navigate(() => void remove(connection));
+                    else void remove(connection);
+                  }}
+                  aria-label={`Delete ${connection.name}`}
+                  title="Delete"
+                >
+                  ×
+                </button>
+              </div>
             </article>
           );
         })}
@@ -405,6 +395,13 @@ export function McpConnections({ overflowTarget }: { overflowTarget?: HTMLElemen
     );
   const inventory = overflowTarget ? (
     <div className="settings-overflow-content memory-saved mcp-server-inventory">
+      <button
+        className="secondary"
+        onClick={() => navigate(reset)}
+        disabled={busy !== 'idle' || savedRefreshPending}
+      >
+        Add server
+      </button>
       {inventoryContents}
     </div>
   ) : (
@@ -418,10 +415,15 @@ export function McpConnections({ overflowTarget }: { overflowTarget?: HTMLElemen
   );
   return (
     <>
-      <SettingSection title="MCP">
+      <SettingSection
+        title={
+          editingId
+            ? connections.find((c) => c.id === editingId)?.name || 'Edit server'
+            : 'New server'
+        }
+      >
         <p className="settings-description">
           Connect an HTTP or local stdio MCP server, then discover its tools for agent grants.
-          Mod-provided servers are managed by their mod.
         </p>
         <div className="field-pair">
           <Field label="Name">
@@ -556,7 +558,12 @@ export function McpConnections({ overflowTarget }: { overflowTarget?: HTMLElemen
                 onClick={() =>
                   setEnvironmentVariables((rows) => [
                     ...rows,
-                    { name: '', value: '', configured: false, rowId: nextEnvironmentId.current++ },
+                    {
+                      name: '',
+                      value: '',
+                      configured: false,
+                      rowId: nextEnvironmentId.current++,
+                    },
                   ])
                 }
               >
